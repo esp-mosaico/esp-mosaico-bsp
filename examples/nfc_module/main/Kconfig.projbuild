@@ -1,0 +1,80 @@
+menu "NFC Module (FSV9512 / WS1850S) Demo"
+
+    choice NFC_MODULE_CHIP
+        prompt "NFC transceiver IC"
+        default NFC_MODULE_CHIP_FSV9512
+        help
+            FSV9512 and WS1850S share the same I2C slave address range (0x28-0x2F when EA=0).
+            Select which NFC transceiver IC is populated on the subboard.
+
+        config NFC_MODULE_CHIP_FSV9512
+            bool "FSV9512 (PN512-compatible: ISO 14443-A/B, FeliCa, Card Emulation)"
+
+        config NFC_MODULE_CHIP_WS1850S
+            bool "WS1850S (ISO 14443-A/B reader/writer)"
+    endchoice
+
+    config NFC_MODULE_I2C_AUTO_DETECT
+        bool "Auto-detect NFC chip I2C address (0x28-0x2F)"
+        default y
+        help
+            With I2C=1 and EA=0 on both FSV9512 and WS1850S, valid 7-bit addresses are 0x28..0x2F.
+            Probes the preferred address first, then scans 0x28..0x2F if needed.
+
+    config NFC_MODULE_I2C_ADDR
+        hex "NFC chip 7-bit I2C address"
+        range 0x08 0x77
+        default 0x28
+        help
+            Preferred 7-bit I2C address (0x28 when EA=0, ADR_0..2=0).
+
+    config NFC_MODULE_I2C_CLOCK_HZ
+        int "NFC chip I2C clock frequency (Hz)"
+        range 10000 400000
+        default 100000
+        help
+            I2C SCL clock frequency (100 kHz works reliably on both WS1850S and FSV9512;
+            FSV9512 also supports 400 kHz Fast mode).
+
+    config NFC_MODULE_POLL_INTERVAL_MS
+        int "Card polling interval (ms)"
+        range 10 2000
+        default 35
+        help
+            Interval between NFC card polls.
+
+    config NFC_MODULE_IDLE_SLEEP_SEC
+        int "Idle timeout before light sleep (seconds, 0 = disabled)"
+        range 0 3600
+        default 10
+        help
+            Enter light sleep after this many seconds without detecting a card.
+            During light sleep the LP Core periodically probes FSV9512 over LP_I2C
+            and lets FSV9512 assert its IRQ pin (GPIO4/GPIO5) to wake ESP32-S31 via EXT1.
+
+    config NFC_MODULE_SLEEP_POLL_MS
+        int "LP Core polling interval during light sleep (ms)"
+        range 50 2000
+        default 120
+        help
+            How often the LP Core wakes FSV9512 during light sleep to check for a passive tag.
+
+    config NFC_MODULE_PRESET_URL_1
+        string "Preset 1 NDEF URI"
+        default "https://espressif.com"
+        help
+            URI written by preset 1.
+
+    config NFC_MODULE_PRESET_TEXT
+        string "Preset 2 NDEF Text"
+        default "Hello ESP-Mosaico!"
+        help
+            UTF-8 text written by preset 2.
+
+    config NFC_MODULE_PRESET_URL_2
+        string "Preset 3 NDEF URI (Bilibili Web Play)"
+        default "https://player.bilibili.com/player.html?bvid=BV1hW411t754&autoplay=1"
+        help
+            URI written by preset 3 (default: Bilibili Web Play - Jingle Bells HD Lyrics).
+
+endmenu
