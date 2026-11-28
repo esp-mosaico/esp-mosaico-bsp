@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * SPDX-FileContributor: 2015-2024 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileContributor: 2015-2026 Espressif Systems (Shanghai) CO LTD
  */
 
 #include <string.h>
@@ -197,9 +197,9 @@ int dhara_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, s
     ret = nand_read(dev_handle, p, offset, length, data);
 #endif
     if (ret != ESP_OK) {
-        if (dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
-            dhara_set_error(err, DHARA_E_ECC);
-        }
+        // Only ESP_FAIL is an ECC verdict; after any other error the ECC status is stale
+        bool ecc = ret == ESP_FAIL && dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED;
+        dhara_set_error(err, ecc ? DHARA_E_ECC : DHARA_E_NONE);
         return -1;
     }
     return 0;
@@ -219,9 +219,9 @@ int dhara_nand_prog(const struct dhara_nand *n, dhara_page_t p, const uint8_t *d
     ret = nand_prog(dev_handle, p, data);
 #endif
     if (ret) {
-        if (ret == ESP_ERR_NOT_FINISHED) {
-            dhara_set_error(err, DHARA_E_BAD_BLOCK);
-        }
+        // ESP_ERR_NOT_FINISHED: Program Execute was issued, so the page must not be programmed again.
+        // Any other failure leaves it untouched: E_NONE keeps the block and Dhara retries the page
+        dhara_set_error(err, ret == ESP_ERR_NOT_FINISHED ? DHARA_E_BAD_BLOCK : DHARA_E_NONE);
         return -1;
     }
     return 0;
@@ -241,9 +241,8 @@ int dhara_nand_erase(const struct dhara_nand *n, dhara_block_t b, dhara_error_t 
     ret = nand_erase_block(dev_handle, b);
 #endif
     if (ret) {
-        if (ret == ESP_ERR_NOT_FINISHED) {
-            dhara_set_error(err, DHARA_E_BAD_BLOCK);
-        }
+        // Erasing again is harmless; only the chip's erase-failed status retires the block
+        dhara_set_error(err, ret == ESP_ERR_NOT_FINISHED ? DHARA_E_BAD_BLOCK : DHARA_E_NONE);
         return -1;
     }
     return 0;
@@ -330,11 +329,14 @@ int dhara_nand_copy(const struct dhara_nand *n, dhara_page_t src, dhara_page_t d
     ret = nand_copy(dev_handle, src, dst);
 #endif
     if (ret) {
-        if (dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
-            dhara_set_error(err, DHARA_E_ECC);
-        }
+        // ESP_ERR_NOT_FINISHED: Program Execute was issued, so dst must not be programmed again.
+        // Any other failure leaves dst untouched: E_NONE keeps the block and Dhara retries src
         if (ret == ESP_ERR_NOT_FINISHED) {
             dhara_set_error(err, DHARA_E_BAD_BLOCK);
+        } else if (ret == ESP_FAIL && dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
+            dhara_set_error(err, DHARA_E_ECC);
+        } else {
+            dhara_set_error(err, DHARA_E_NONE);
         }
         return -1;
     }

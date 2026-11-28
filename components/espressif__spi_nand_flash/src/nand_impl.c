@@ -435,7 +435,9 @@ esp_err_t nand_prog(spi_nand_flash_device_t *handle, uint32_t page, const uint8_
     ESP_GOTO_ON_ERROR(spi_nand_program_load(handle, (uint8_t *)&markers,
                                             column_addr + handle->chip.page_size, 4), fail, TAG, "");
 
-    ESP_GOTO_ON_ERROR(program_execute_and_wait(handle, page, &status), fail, TAG, "");
+    // From Program Execute on the page may hold partial data: every failure reports
+    // ESP_ERR_NOT_FINISHED so the caller never programs it again
+    ESP_GOTO_ON_ERROR(program_execute_and_wait(handle, page, &status), fail_programmed, TAG, "");
 
     if ((status & STAT_PROGRAM_FAILED) != 0) {
         ESP_LOGE(TAG, "prog failed, page=%"PRIu32", status=0x%02x", page, status);
@@ -446,18 +448,17 @@ esp_err_t nand_prog(spi_nand_flash_device_t *handle, uint32_t page, const uint8_
     // Reload the just-programmed page into cache before reading it back: spi_nand_read()
     // only reads from cache, and the cache is not guaranteed to still hold the programmed
     // data straight after program_execute on all chips.
-    ESP_GOTO_ON_ERROR(read_page_and_wait(handle, page, NULL), fail, TAG, "");
-    ret = s_verify_write(handle, data, column_addr, handle->chip.page_size);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "%s: prog page=%"PRIu32" write verification failed", __func__, page);
-    }
-    ret = s_verify_write(handle, (uint8_t *)&markers, column_addr + handle->chip.page_size, 4);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "%s: prog page=%"PRIu32" markers write verification failed", __func__, page);
-    }
+    ESP_GOTO_ON_ERROR(read_page_and_wait(handle, page, NULL), fail_programmed, TAG, "");
+    ESP_GOTO_ON_ERROR(s_verify_write(handle, data, column_addr, handle->chip.page_size), fail_programmed, TAG,
+                      "%s: prog page=%"PRIu32" write verification failed", __func__, page);
+    ESP_GOTO_ON_ERROR(s_verify_write(handle, (uint8_t *)&markers, column_addr + handle->chip.page_size, 4),
+                      fail_programmed, TAG, "%s: prog page=%"PRIu32" markers write verification failed", __func__, page);
 #endif //CONFIG_NAND_FLASH_VERIFY_WRITE
 
     return ret;
+fail_programmed:
+    ESP_LOGE(TAG, "Error in nand_prog after Program Execute %d", ret);
+    return ESP_ERR_NOT_FINISHED;
 fail:
     ESP_LOGE(TAG, "Error in nand_prog %d", ret);
     return ret;
@@ -563,6 +564,7 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
 {
     ESP_LOGD(TAG, "copy, src=%"PRIu32", dst=%"PRIu32"", src, dst);
     esp_err_t ret = ESP_OK;
+    uint8_t *copy_buf = NULL;
 #if CONFIG_NAND_FLASH_VERIFY_WRITE
     uint8_t *temp_buf = NULL;
 #endif //CONFIG_NAND_FLASH_VERIFY_WRITE
@@ -586,7 +588,7 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
 
     if (need_ram_copy) {
         // Copy through RAM when HW Internal Data Move is not valid for this src/dst pair.
-        uint8_t *copy_buf = heap_caps_malloc(handle->chip.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        copy_buf = heap_caps_malloc(handle->chip.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
         ESP_GOTO_ON_FALSE(copy_buf, ESP_ERR_NO_MEM, fail, TAG, "Failed to allocate copy buffer");
 
         ESP_GOTO_ON_ERROR(spi_nand_read(handle, copy_buf, src_column_addr, handle->chip.page_size), fail, TAG, "");
@@ -600,16 +602,13 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
         uint8_t markers[4] = { 0xFF, 0xFF, 0x00, 0x00 };
         ESP_GOTO_ON_ERROR(spi_nand_program_load(handle, (uint8_t *)&markers,
                                                 dst_column_addr + handle->chip.page_size, 4), fail, TAG, "");
-        ESP_GOTO_ON_ERROR(program_execute_and_wait(handle, dst, &status), fail, TAG, "");
-
-        if ((status & STAT_PROGRAM_FAILED) != 0) {
-            ESP_LOGD(TAG, "copy, prog failed");
-            return ESP_ERR_NOT_FINISHED;
-        }
         free(copy_buf);
+        copy_buf = NULL;
     }
 
-    ESP_GOTO_ON_ERROR(program_execute_and_wait(handle, dst, &status), fail, TAG, "");
+    // From Program Execute on dst may hold partial data: every failure reports
+    // ESP_ERR_NOT_FINISHED so the caller never programs dst again
+    ESP_GOTO_ON_ERROR(program_execute_and_wait(handle, dst, &status), fail_programmed, TAG, "");
     if ((status & STAT_PROGRAM_FAILED) != 0) {
         ESP_LOGD(TAG, "copy, prog failed");
         return ESP_ERR_NOT_FINISHED;
@@ -619,40 +618,50 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
     // First read src page data from cache to temp_buf
     if (need_ram_copy) {
         // Then read src page data from nand memory array and load it in cache
-        ESP_GOTO_ON_ERROR(read_page_and_wait(handle, src, &status), fail, TAG, "");
+        ESP_GOTO_ON_ERROR(read_page_and_wait(handle, src, &status), fail_programmed, TAG, "");
         if (is_ecc_error(handle, status)) {
             ESP_LOGE(TAG, "%s: dst_page=%"PRIu32" read, ecc error", __func__, dst);
-            goto fail;
+            ret = ESP_FAIL;
+            goto fail_programmed;
         }
     }
 
     temp_buf = heap_caps_malloc(handle->chip.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    ESP_RETURN_ON_FALSE(temp_buf != NULL, ESP_ERR_NO_MEM, TAG, "nomem");
-    if (spi_nand_read(handle, temp_buf, src_column_addr, handle->chip.page_size)) {
+    ESP_GOTO_ON_FALSE(temp_buf != NULL, ESP_ERR_NO_MEM, fail_programmed, TAG, "nomem");
+    ret = spi_nand_read(handle, temp_buf, src_column_addr, handle->chip.page_size);
+    if (ret != ESP_OK) {
         ESP_LOGE(TAG, "%s: Failed to read src_page=%"PRIu32"", __func__, src);
-        goto fail;
+        goto fail_programmed;
     }
     // Then read dst page data from nand memory array and load it in cache
-    ESP_GOTO_ON_ERROR(read_page_and_wait(handle, dst, &status), fail, TAG, "");
+    ESP_GOTO_ON_ERROR(read_page_and_wait(handle, dst, &status), fail_programmed, TAG, "");
     if (is_ecc_error(handle, status)) {
         ESP_LOGE(TAG, "%s: dst_page=%"PRIu32" read, ecc error", __func__, dst);
-        goto fail;
+        ret = ESP_FAIL;
+        goto fail_programmed;
     }
     // Check if the data in the src page matches the dst page
     ret = s_verify_write(handle, temp_buf, dst_column_addr, handle->chip.page_size);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "%s: dst_page=%"PRIu32" write verification failed", __func__, dst);
+        goto fail_programmed;
     }
 
     free(temp_buf);
 #endif //CONFIG_NAND_FLASH_VERIFY_WRITE
     return ret;
 
+fail_programmed:
+    ESP_LOGE(TAG, "Error in nand_copy after Program Execute %d", ret);
+    ret = ESP_ERR_NOT_FINISHED;
+    goto cleanup;
 fail:
+    ESP_LOGE(TAG, "Error in nand_copy %d", ret);
+cleanup:
+    free(copy_buf);
 #if CONFIG_NAND_FLASH_VERIFY_WRITE
     free(temp_buf);
 #endif //CONFIG_NAND_FLASH_VERIFY_WRITE
-    ESP_LOGE(TAG, "Error in nand_copy %d", ret);
     return ret;
 }
 

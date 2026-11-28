@@ -218,9 +218,13 @@ esp_err_t nand_prog(spi_nand_flash_device_t *handle, uint32_t page, const uint8_
     esp_err_t ret = ESP_OK;
     uint32_t data_offset = page * handle->chip.emulated_page_size;
 
-    ESP_RETURN_ON_ERROR(nand_emul_write(handle, data_offset, data, handle->chip.page_size), TAG, "Error in nand_prog %d", ret);
-    ESP_RETURN_ON_ERROR(nand_emul_write(handle, data_offset + handle->chip.page_size,
-                                        s_oob_used_page_markers, sizeof(s_oob_used_page_markers)), TAG, "Error in nand_prog %d", ret);
+    // Same contract as the SPI implementation: once the page is written, report ESP_ERR_NOT_FINISHED
+    if (nand_emul_write(handle, data_offset, data, handle->chip.page_size) != ESP_OK ||
+            nand_emul_write(handle, data_offset + handle->chip.page_size,
+                            s_oob_used_page_markers, sizeof(s_oob_used_page_markers)) != ESP_OK) {
+        ESP_LOGE(TAG, "Error in nand_prog after writing the page");
+        return ESP_ERR_NOT_FINISHED;
+    }
 
     return ret;
 }
@@ -260,10 +264,13 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
 
     ESP_RETURN_ON_ERROR(nand_emul_read(handle, (size_t)src_offset, (void *)handle->read_buffer, handle->chip.page_size),
                         TAG, "Error in nand_copy %d", ret);
-    ESP_RETURN_ON_ERROR(nand_emul_write(handle, (size_t)dst_offset, (void *)handle->read_buffer, handle->chip.page_size),
-                        TAG, "Error in nand_copy %d", ret);
-    ESP_RETURN_ON_ERROR(nand_emul_write(handle, (size_t)dst_offset + handle->chip.page_size,
-                                        s_oob_used_page_markers, sizeof(s_oob_used_page_markers)), TAG, "Error in nand_copy %d", ret);
+    // Same contract as the SPI implementation: once dst is written, report ESP_ERR_NOT_FINISHED
+    if (nand_emul_write(handle, (size_t)dst_offset, (void *)handle->read_buffer, handle->chip.page_size) != ESP_OK ||
+            nand_emul_write(handle, (size_t)dst_offset + handle->chip.page_size,
+                            s_oob_used_page_markers, sizeof(s_oob_used_page_markers)) != ESP_OK) {
+        ESP_LOGE(TAG, "Error in nand_copy after writing dst");
+        return ESP_ERR_NOT_FINISHED;
+    }
 
     return ret;
 }
