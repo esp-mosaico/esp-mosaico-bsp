@@ -21,21 +21,24 @@ At the Unity menu, enter `[auto]` to run the bounded automated suite. Tests tagg
 | --- | --- | --- | --- |
 | Basic | JEDEC ID / device detection | P0 | `P0 JEDEC ID and geometry` |
 | Basic | Reset / Busy status | P0 | `P0 reset and busy status` |
+| Basic | Stale BUSY after delayed STATUS polling | P1 | `P1 stale BUSY reads after delayed polling` (erases the last good block); after a polling gap Zbit reports stale BUSY for up to about one operation time (read 120 us, program 540 us, erase none), which must stay within 2x the expected operation time |
 | Basic | Page Read / Program / Block Erase | P0 | `P0 page program read and block erase` |
 | Basic | Cross-page and cross-block | P0 | `P0 cross-page and cross-block access` |
 | Basic | Address boundaries / arguments | P0 | `P0 block-device address boundaries and arguments` |
 | Integrity | Deterministic random data | P0 | `P0 deterministic random data` |
 | Integrity | 00 / FF / AA / 55 | P0 | `P0 fixed data patterns` |
 | Integrity | Unaligned access | P0 | Raw partial-read and filesystem unaligned-write cases |
-| NAND | Corrected / uncorrectable ECC | P0 | Automated status-map validation plus manual fault injection; Zbit reports `IGNORED` if it rejects the required repeat-program operation |
+| NAND | Corrected / uncorrectable ECC | P0 | `P0 ECC status decoding` validates the status map. Zbit does not expose its ECC parity, so real bit errors cannot be injected to verify correction |
 | NAND | Factory bad blocks | P0 | Scans every factory bad-block marker without modifying it |
 | NAND | Program / Erase failure | P0 | Protects the array and verifies failure propagation |
-| NAND | Illegal repeated program | P1 | Manual characterization; accepts explicit failure or documented partial-program behavior |
+| NAND | Illegal repeated program | P1 | Manual QIO characterization. Zbit: repeating identical data is harmless; different data reports program success, stores `first AND second`, and leaves the page uncorrectable |
 | NAND | OOB / spare area | P1 | Programs and reads a controlled OOB range in an expendable block |
 | Reliability | Power-loss recovery | P0 | Two-phase manual prepare/verify; physically remove power at `POWER_CUT_READY` |
 | Reliability | Long random read/write | P1 | 10,000 deterministic random update/readback operations |
 | Reliability | Endurance / bad-block growth | P1 | 1,000 erase/program/read cycles and before/after bad-block scans |
 | Reliability | Data retention | P1 | Two-phase manual prepare/verify around the required powered-off interval |
+| Reliability | READY polling under task stalls | P1 | Manual `P1 READY polling under task stalls`; 20 preemptions of 90 ms during page reads must not time out |
+| Reliability | Filesystem writes under task stalls | P1 | Manual destructive `P1 filesystem writes under task stalls`; erases the whole NAND, injects 100 preemptions of 90 ms during LittleFS writes, then requires no write error, no uncorrectable page and a clean remount |
 | Integration | Concurrent access | P1 | Two VFS writer tasks with size/result verification |
 | Integration | Filesystem mount/recovery | P1 | Format, durable write, unmount/remount, readback and reclaim |
 | Performance | Sequential/random throughput | P1 | Reports KiB/s for 1 MiB sequential writes and random reads |
