@@ -22,6 +22,8 @@
 #define NAND_WAIT_READY_TIMEOUT_MULT 10U
 #define NAND_WAIT_READY_MIN_TIMEOUT_US 20000U
 #define NAND_WAIT_READY_POLL_DELAY_US 10U
+/* Slack over the initial delay or tick before an interval between STATUS reads counts as a polling gap. */
+#define NAND_WAIT_READY_GAP_US 1000U
 
 static const char *TAG = "nand_hal";
 
@@ -180,15 +182,26 @@ static esp_err_t wait_for_ready(spi_nand_flash_device_t *dev, uint32_t expected_
     if (timeout_us < NAND_WAIT_READY_MIN_TIMEOUT_US) {
         timeout_us = NAND_WAIT_READY_MIN_TIMEOUT_US;
     }
+    /* After a polling gap (preemption, cache-disabled flash write) Zbit reports stale BUSY
+     * for about one operation time. A false timeout after Program Execute makes the caller
+     * program the page again, so only polling time counts: each interval between STATUS
+     * reads adds at most the initial delay (short operations) or one tick, plus 1 ms. */
+    uint64_t step_limit_us = NAND_WAIT_READY_GAP_US + (expected_operation_time_us < ROM_WAIT_THRESHOLD_US ?
+                                                       expected_operation_time_us : 1000000U / configTICK_RATE_HZ);
+    uint64_t polled_us = 0;
+    int64_t prev_us = start_us;
 
     if (expected_operation_time_us < ROM_WAIT_THRESHOLD_US) {
         esp_rom_delay_us(expected_operation_time_us);
     }
 
     while (true) {
-        /* Sample the deadline before STATUS: a task preempted after reading
-         * BUSY must read STATUS again past the deadline before timing out. */
-        int64_t elapsed_us = esp_timer_get_time() - start_us;
+        /* Sample the time before STATUS: a task preempted after reading BUSY must read
+         * STATUS again before timing out. */
+        int64_t now_us = esp_timer_get_time();
+        uint64_t step_us = (uint64_t)(now_us - prev_us);
+        polled_us += step_us < step_limit_us ? step_us : step_limit_us;
+        prev_us = now_us;
         uint8_t status;
         ESP_RETURN_ON_ERROR(spi_nand_read_register(dev, REG_STATUS, &status), TAG, "");
 
@@ -199,9 +212,9 @@ static esp_err_t wait_for_ready(spi_nand_flash_device_t *dev, uint32_t expected_
             break;
         }
 
-        if ((uint64_t)elapsed_us >= timeout_us) {
-            ESP_LOGE(TAG, "STAT_BUSY timeout: status=0x%02x, expected_op=%" PRIu32 " us, timeout=%" PRIu64 " us, waited=%" PRId64 " us",
-                     status, expected_operation_time_us, timeout_us, elapsed_us);
+        if (polled_us >= timeout_us) {
+            ESP_LOGE(TAG, "STAT_BUSY timeout: status=0x%02x, expected_op=%" PRIu32 " us, timeout=%" PRIu64 " us, polled=%" PRIu64 " us, waited=%" PRId64 " us",
+                     status, expected_operation_time_us, timeout_us, polled_us, now_us - start_us);
             return ESP_ERR_TIMEOUT;
         }
 

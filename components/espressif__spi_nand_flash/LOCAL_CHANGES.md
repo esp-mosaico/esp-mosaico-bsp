@@ -12,6 +12,10 @@ This is a modified local copy; the manifest version denotes the upstream baselin
   so a 10 ms preemption at 100 Hz falsely timed out 25 us page loads during downloads.
 - Use a microsecond READY deadline with a 20 ms floor and paced short-operation polling, avoiding
   tick-rate-dependent false failures on devices whose occasional busy time exceeds table timing.
+- Count only polling time towards the READY timeout: each interval between STATUS reads adds at most
+  the initial delay or one tick, plus 1 ms. After a polling gap Zbit reports stale BUSY for about one
+  operation time, and a false timeout after Program Execute made Dhara program the same page again
+  (uncorrectable).
 - Drop the always-`ESP_OK` `ret` from ID-read error logs; silent-check builds warned it was unused.
 - Backport Zbit ZB35Q01CYIG support from [PR #917](https://github.com/espressif/idf-extra-components/pull/917).
 - Omit upstream test apps/helpers; normalize whitespace.
