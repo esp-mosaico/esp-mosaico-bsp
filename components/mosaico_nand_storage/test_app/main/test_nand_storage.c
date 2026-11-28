@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "bsp/nand_flash.h"
 #include "esp_heap_caps.h"
+#include "esp_nand_blockdev.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -54,8 +55,26 @@ TEST_CASE("P0 block-device address boundaries and arguments", "[nand][storage][p
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, mosaico_nand_storage_mount(&invalid));
 }
 
+/* Format leaves 2% of the blocks unmapped so bad blocks up to that allowance keep the volume mountable. */
+static uint64_t expected_volume_bytes(void)
+{
+    (void)mosaico_nand_storage_unmount();
+    esp_blockdev_handle_t device = NULL;
+    TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &device));
+    esp_blockdev_cmd_arg_nand_flash_info_t info = {0};
+    const esp_err_t err = device->ops->ioctl(device, ESP_BLOCKDEV_CMD_GET_NAND_FLASH_INFO, &info);
+    const uint64_t capacity = device->geometry.disk_size;
+    TEST_ESP_OK(device->ops->release(device));
+    TEST_ESP_OK(err);
+    const uint64_t reserve = (uint64_t)(info.geometry.num_blocks / 50U) * info.geometry.block_size;
+    TEST_ASSERT_TRUE(reserve > 0 && reserve < capacity);
+    printf("ftl_capacity=%" PRIu64 " bad_block_reserve=%" PRIu64 "\n", capacity, reserve);
+    return capacity - reserve;
+}
+
 TEST_CASE("P1 filesystem format mount unmount and recovery", "[nand][storage][p1][auto][destructive]")
 {
+    const uint64_t volume = expected_volume_bytes();
     format_storage();
     uint8_t expected[TEST_CHUNK];
     uint8_t actual[TEST_CHUNK];
@@ -76,9 +95,9 @@ TEST_CASE("P1 filesystem format mount unmount and recovery", "[nand][storage][p1
     TEST_ESP_OK(mosaico_nand_storage_reclaim());
     uint64_t total = 0, used = 0;
     TEST_ESP_OK(mosaico_nand_storage_info(&total, &used, NULL, NULL));
-    TEST_ASSERT_TRUE(total > 0);
+    printf("filesystem_total=%" PRIu64 " expected=%" PRIu64 " used=%" PRIu64 "\n", total, volume, used);
+    TEST_ASSERT_TRUE(total == volume);
     TEST_ASSERT_TRUE(used <= total);
-    printf("filesystem_total=%" PRIu64 " used=%" PRIu64 "\n", total, used);
 }
 
 TEST_CASE("P0 non-aligned filesystem writes", "[nand][storage][p0][auto][destructive]")

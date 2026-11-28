@@ -81,6 +81,12 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
             cleanup_partial(ctx);
             return err;
         }
+    } else {
+        err = storage_volume_format_size(ctx->blockdev, &volume_bytes);
+        if (err != ESP_OK) {
+            cleanup_partial(ctx);
+            return err;
+        }
     }
     /* Dhara capacity can change as its bad-block estimate is restored. Keep
      * existing geometry unless the user requested a new filesystem. */

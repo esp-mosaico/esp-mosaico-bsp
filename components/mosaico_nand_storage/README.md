@@ -34,7 +34,10 @@ esp_err_t maintenance = mosaico_nand_storage_reclaim();
   Formatting clears logical mappings and recreates LittleFS; obtain user
   confirmation in the application. Lifecycle/maintenance calls are serialized;
   cancellation callbacks must not perform IO or reenter storage APIs.
-- One volume uses the whole board NAND. The legacy page path and the optional
+- One volume uses the whole board NAND. `format()` sizes it 2% of the NAND blocks
+  below the current FTL capacity, so bad blocks up to the NAND's lifetime
+  allowance keep it mountable. Volumes formatted before this reserve keep their
+  size and can stop mounting once enough blocks go bad. The legacy page path and the optional
   block-device path are mutually exclusive. Keep the legacy configuration with
   `NAND_FLASH_ENABLE_BDL` disabled for existing page-API applications.
 
