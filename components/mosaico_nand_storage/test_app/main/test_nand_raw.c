@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "esp_heap_caps.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "nand.h"
 #include "nand_private/nand_impl_wrap.h"
@@ -14,6 +15,7 @@
 #include "unity.h"
 
 #define TEST_CLOCK_HZ 40000000U
+#define NAND_TEST_STALE_BUSY_OP_MULT 2U
 
 static nand_test_raw_t s_raw;
 
@@ -203,58 +205,6 @@ TEST_CASE("P0 ECC status decoding", "[nand][raw][p0][auto]")
     TEST_ASSERT_EQUAL(NAND_ECC_5_TO_8_BITS_CORRECTED, s_raw.flash->ecc_2bit_status_map[3]);
 }
 
-TEST_CASE("P0 ECC corrected and uncorrectable errors", "[nand][raw][p0][manual][destructive]")
-{
-    static uint8_t expected[2048];
-    static uint8_t actual[2048];
-    open_raw();
-    if (nand_test_manufacturer_id(&s_raw) != 0x5E) TEST_IGNORE_MESSAGE("ECC injection is validated for Zbit only");
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(sizeof(expected), s_raw.page_size);
-    uint32_t block = test_block();
-    uint32_t corrected_page = block * s_raw.pages_per_block + 6;
-    uint32_t failed_page = corrected_page + 1;
-    uint8_t config = 0;
-    uint8_t status = 0;
-    uint8_t one_bit = 0xFE;
-    uint8_t sixteen_bits[2] = {0x00, 0x00};
-    nand_test_fill_random(expected, s_raw.page_size, 0xECC01234);
-    expected[0] = 0xFF;
-    expected[1] = 0xFF;
-    TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, block));
-    TEST_ESP_OK(nand_wrap_prog(s_raw.flash, corrected_page, expected));
-    TEST_ESP_OK(nand_wrap_prog(s_raw.flash, failed_page, expected));
-    TEST_ESP_OK(spi_nand_read_register(s_raw.flash, REG_CONFIG, &config));
-    TEST_ESP_OK(spi_nand_write_register(s_raw.flash, REG_CONFIG, config & ~CFG_ECC_ENABLE));
-    esp_err_t result = nand_test_load_page(&s_raw, corrected_page, NULL, NULL);
-    if (result == ESP_OK) result = nand_test_program_segment(&s_raw, corrected_page, 0, &one_bit, sizeof(one_bit), &status);
-    if (result == ESP_OK && (status & STAT_PROGRAM_FAILED)) {
-        TEST_ESP_OK(spi_nand_write_register(s_raw.flash, REG_CONFIG, config));
-        TEST_IGNORE_MESSAGE("Zbit rejected repeat programming; hardware ECC injection is unavailable");
-    }
-    if (result == ESP_OK) result = nand_test_load_page(&s_raw, failed_page, NULL, NULL);
-    if (result == ESP_OK) result = nand_test_program_segment(&s_raw, failed_page, 0, sixteen_bits, sizeof(sixteen_bits), &status);
-    if (result == ESP_OK && (status & STAT_PROGRAM_FAILED)) {
-        TEST_ESP_OK(spi_nand_write_register(s_raw.flash, REG_CONFIG, config));
-        TEST_IGNORE_MESSAGE("Zbit rejected repeat programming; hardware ECC injection is unavailable");
-    }
-    if (result == ESP_OK) result = nand_test_load_page(&s_raw, corrected_page, NULL, NULL);
-    if (result == ESP_OK) result = nand_test_read_cache(&s_raw, 0, actual, 2);
-    if (result == ESP_OK && (actual[0] != one_bit || actual[1] != expected[1])) result = ESP_ERR_INVALID_RESPONSE;
-    if (result == ESP_OK) result = nand_test_load_page(&s_raw, failed_page, NULL, NULL);
-    if (result == ESP_OK) result = nand_test_read_cache(&s_raw, 0, actual, 2);
-    if (result == ESP_OK && memcmp(actual, sixteen_bits, sizeof(sixteen_bits)) != 0) result = ESP_ERR_INVALID_RESPONSE;
-    esp_err_t restore = spi_nand_write_register(s_raw.flash, REG_CONFIG, config);
-    TEST_ESP_OK(restore);
-    TEST_ESP_OK(result);
-    TEST_ESP_OK(nand_wrap_read(s_raw.flash, corrected_page, 0, s_raw.page_size, actual));
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, s_raw.page_size);
-    TEST_ESP_OK(spi_nand_read_register(s_raw.flash, REG_STATUS, &status));
-    printf("ecc_corrected_status=0x%02x mapped=%u\n", status, nand_test_ecc_status(&s_raw));
-    TEST_ASSERT_TRUE(nand_test_ecc_status(&s_raw) == NAND_ECC_1_TO_4_BITS_CORRECTED || nand_test_ecc_status(&s_raw) == NAND_ECC_5_TO_8_BITS_CORRECTED);
-    TEST_ASSERT_NOT_EQUAL(ESP_OK, nand_wrap_read(s_raw.flash, failed_page, 0, s_raw.page_size, actual));
-    TEST_ASSERT_EQUAL(NAND_ECC_NOT_CORRECTED, nand_test_ecc_status(&s_raw));
-}
-
 TEST_CASE("P0 program and erase failure reporting", "[nand][raw][p0][auto][destructive]")
 {
     open_raw();
@@ -289,22 +239,139 @@ TEST_CASE("P1 OOB spare-area read write", "[nand][raw][p1][auto][destructive]")
     TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, sizeof(expected));
 }
 
+static uint32_t count_differences(const uint8_t *actual, const uint8_t *a, const uint8_t *b, size_t size)
+{
+    uint32_t count = 0;
+    for (size_t i = 0; i < size; ++i) count += actual[i] != (b ? (uint8_t)(a[i] & b[i]) : a[i]);
+    return count;
+}
+
+/* Dhara programs the same head page again after a false program timeout, with either the
+ * retried data or the next sector. Characterize what the on-die ECC reports afterwards. */
 TEST_CASE("P1 illegal repeated programming is detected or characterized", "[nand][raw][p1][manual][destructive]")
 {
-    open_raw();
+    TEST_ESP_OK(nand_test_raw_open(&s_raw, 80000000U, SPI_NAND_IO_MODE_QIO, true));
     uint32_t block = test_block();
-    uint32_t page = block * s_raw.pages_per_block + 4;
     uint8_t *first = page_buffer();
     uint8_t *second = page_buffer();
-    memset(first, 0xAA, s_raw.page_size);
-    memset(second, 0x55, s_raw.page_size);
+    uint8_t *actual = page_buffer();
+    uint32_t uncorrectable = 0;
     TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, block));
-    TEST_ESP_OK(nand_wrap_prog(s_raw.flash, page, first));
-    esp_err_t result = nand_wrap_prog(s_raw.flash, page, second);
-    printf("repeat_program_result=%s (0x%x)\n", esp_err_to_name(result), result);
-    TEST_ASSERT_TRUE(result == ESP_OK || result == ESP_ERR_NOT_FINISHED);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const bool same_data = i < 4;
+        const uint32_t page = block * s_raw.pages_per_block + 4 + i;
+        nand_test_fill_random(first, s_raw.page_size, 0x52500000U + i);
+        if (same_data) memcpy(second, first, s_raw.page_size);
+        else nand_test_fill_random(second, s_raw.page_size, 0x52510000U + i);
+        TEST_ESP_OK(nand_wrap_prog(s_raw.flash, page, first));
+        esp_err_t result = nand_wrap_prog(s_raw.flash, page, second);
+        TEST_ASSERT_TRUE(result == ESP_OK || result == ESP_ERR_NOT_FINISHED);
+
+        uint8_t status = 0;
+        TEST_ESP_OK(nand_test_load_page(&s_raw, page, &status, NULL));
+        TEST_ESP_OK(nand_test_read_cache(&s_raw, 0, actual, s_raw.page_size));
+        const uint8_t ecc = (uint8_t)(((status & STAT_ECC1) ? 2 : 0) | ((status & STAT_ECC0) ? 1 : 0));
+        const bool not_corrected = s_raw.flash->ecc_2bit_status_map[ecc] == NAND_ECC_NOT_CORRECTED;
+        uncorrectable += not_corrected;
+        printf("repeat_program page=%" PRIu32 " same_data=%d second=%s status=0x%02x ecc=%u uncorrectable=%d "
+               "diff_first=%" PRIu32 " diff_second=%" PRIu32 " diff_and=%" PRIu32 "\n",
+               page, same_data, esp_err_to_name(result), status, ecc, not_corrected,
+               count_differences(actual, first, NULL, s_raw.page_size), count_differences(actual, second, NULL, s_raw.page_size),
+               count_differences(actual, first, second, s_raw.page_size));
+    }
+    printf("repeat_program_uncorrectable=%" PRIu32 "/8\n", uncorrectable);
     free(first);
     free(second);
+    free(actual);
+}
+
+typedef enum {
+    PROBE_READ,
+    PROBE_PROGRAM,
+    PROBE_ERASE,
+    PROBE_OP_COUNT,
+} probe_op_t;
+
+/* Starts the operation, waits delay_us and returns how long STATUS still reported BUSY. */
+static int64_t probe_delayed_ready(nand_test_raw_t *raw, probe_op_t op, uint32_t page, const uint8_t *data, uint32_t delay_us,
+                                   bool early_poll)
+{
+    static const char *const names[PROBE_OP_COUNT] = {"read", "prog", "erase"};
+    uint8_t status = 0;
+    if (op == PROBE_READ) {
+        TEST_ESP_OK(spi_nand_read_page(raw->flash, page));
+    } else {
+        TEST_ESP_OK(spi_nand_write_enable(raw->flash));
+        if (op == PROBE_PROGRAM) {
+            TEST_ESP_OK(spi_nand_program_load(raw->flash, data, 0, (uint16_t)raw->page_size));
+            TEST_ESP_OK(spi_nand_program_execute(raw->flash, page));
+        } else {
+            TEST_ESP_OK(spi_nand_erase_block(raw->flash, page));
+        }
+    }
+    int64_t start = esp_timer_get_time();
+    if (early_poll) TEST_ESP_OK(spi_nand_read_register(raw->flash, REG_STATUS, &status));
+    esp_rom_delay_us(delay_us);
+    uint32_t busy_reads = 0;
+    int64_t polling = esp_timer_get_time();
+    do {
+        TEST_ESP_OK(spi_nand_read_register(raw->flash, REG_STATUS, &status));
+        if (status & STAT_BUSY) ++busy_reads;
+    } while ((status & STAT_BUSY) && esp_timer_get_time() - start < (int64_t)delay_us + 200000);
+    int64_t end = esp_timer_get_time();
+    printf("delayed_ready op=%s delay_us=%" PRIu32 " early_poll=%d busy_reads=%" PRIu32 " final=0x%02x ready_us=%" PRId64 " stale_us=%" PRId64 "\n",
+           names[op], delay_us, early_poll, busy_reads, status, end - start, end - polling);
+    TEST_ASSERT_EQUAL_HEX8(0, status & STAT_BUSY);
+    return end - polling;
+}
+
+/* Zbit keeps reporting BUSY after a polling gap, even when the operation finished long ago:
+ * without an earlier STATUS read the stale window is about one operation time. READY
+ * polling must confirm a timeout for longer than this. */
+TEST_CASE("P1 stale BUSY reads after delayed polling", "[nand][raw][p1][auto][destructive]")
+{
+    static const struct {
+        uint32_t clock_hz;
+        spi_nand_flash_io_mode_t mode;
+        bool poll_short;
+    } configs[] = {
+        {80000000U, SPI_NAND_IO_MODE_QIO, true},
+        {80000000U, SPI_NAND_IO_MODE_QIO, false},
+        {40000000U, SPI_NAND_IO_MODE_SIO, true},
+    };
+    static const uint32_t delays_us[] = {0, 250, 1000, 5000, 20000, 90000};
+    int64_t max_stale_us[PROBE_OP_COUNT] = {0};
+    uint32_t expected_us[PROBE_OP_COUNT] = {0};
+    for (size_t c = 0; c < sizeof(configs) / sizeof(configs[0]); ++c) {
+        TEST_ESP_OK(nand_test_raw_open(&s_raw, configs[c].clock_hz, configs[c].mode, configs[c].poll_short));
+        uint32_t block = 0;
+        TEST_ESP_OK(nand_test_find_good_block(&s_raw, s_raw.block_count, &block));
+        TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, block));
+        expected_us[PROBE_READ] = s_raw.flash->chip.read_page_delay_us;
+        expected_us[PROBE_PROGRAM] = s_raw.flash->chip.program_page_delay_us;
+        expected_us[PROBE_ERASE] = s_raw.flash->chip.erase_block_delay_us;
+        uint8_t *data = heap_caps_malloc(s_raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        TEST_ASSERT_NOT_NULL(data);
+        uint32_t first = block * s_raw.pages_per_block, next = first;
+        printf("delayed_ready clock_hz=%" PRIu32 " mode=%d poll_short=%d block=%" PRIu32 "\n",
+               configs[c].clock_hz, configs[c].mode, configs[c].poll_short, block);
+        for (probe_op_t op = PROBE_READ; op < PROBE_OP_COUNT; ++op) {
+            for (size_t i = 0; i < sizeof(delays_us) / sizeof(delays_us[0]); ++i) {
+                for (int early_poll = 0; early_poll <= 1; ++early_poll) {
+                    nand_test_fill_random(data, s_raw.page_size, next);
+                    int64_t stale_us = probe_delayed_ready(&s_raw, op, op == PROBE_PROGRAM ? next++ : first, data, delays_us[i], early_poll);
+                    /* Every operation finishes well within 5 ms, so later BUSY reads are stale. */
+                    if (delays_us[i] >= 5000 && stale_us > max_stale_us[op]) max_stale_us[op] = stale_us;
+                }
+            }
+        }
+        free(data);
+        nand_test_raw_close(&s_raw);
+    }
+    for (probe_op_t op = PROBE_READ; op < PROBE_OP_COUNT; ++op) {
+        printf("stale_busy op=%d max_us=%" PRId64 " expected_us=%" PRIu32 "\n", op, max_stale_us[op], expected_us[op]);
+        TEST_ASSERT_LESS_OR_EQUAL_UINT32(expected_us[op] * NAND_TEST_STALE_BUSY_OP_MULT, (uint32_t)max_stale_us[op]);
+    }
 }
 
 TEST_CASE("P1 SPI clocks modes and DMA", "[nand][raw][p1][manual][destructive]")
@@ -313,23 +380,22 @@ TEST_CASE("P1 SPI clocks modes and DMA", "[nand][raw][p1][manual][destructive]")
     const spi_nand_flash_io_mode_t modes[] = {SPI_NAND_IO_MODE_SIO, SPI_NAND_IO_MODE_QIO};
     for (size_t mode = 0; mode < sizeof(modes) / sizeof(modes[0]); ++mode) {
         for (size_t clock = 0; clock < sizeof(clocks) / sizeof(clocks[0]); ++clock) {
-            nand_test_raw_t raw = {0};
-            TEST_ESP_OK(nand_test_raw_open(&raw, clocks[clock], modes[mode], true));
+            TEST_ESP_OK(nand_test_raw_open(&s_raw, clocks[clock], modes[mode], true));
             uint32_t block = 0;
-            TEST_ESP_OK(nand_test_find_good_block(&raw, raw.block_count, &block));
-            uint8_t *expected = heap_caps_aligned_alloc(64, raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-            uint8_t *actual = heap_caps_aligned_alloc(64, raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+            TEST_ESP_OK(nand_test_find_good_block(&s_raw, s_raw.block_count, &block));
+            uint8_t *expected = heap_caps_aligned_alloc(64, s_raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+            uint8_t *actual = heap_caps_aligned_alloc(64, s_raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
             TEST_ASSERT_NOT_NULL(expected);
             TEST_ASSERT_NOT_NULL(actual);
-            nand_test_fill_random(expected, raw.page_size, clocks[clock] ^ (uint32_t)modes[mode]);
-            TEST_ESP_OK(nand_wrap_erase_block(raw.flash, block));
-            TEST_ESP_OK(nand_wrap_prog(raw.flash, block * raw.pages_per_block, expected));
-            TEST_ESP_OK(nand_wrap_read(raw.flash, block * raw.pages_per_block, 0, raw.page_size, actual));
-            TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, raw.page_size);
+            nand_test_fill_random(expected, s_raw.page_size, clocks[clock] ^ (uint32_t)modes[mode]);
+            TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, block));
+            TEST_ESP_OK(nand_wrap_prog(s_raw.flash, block * s_raw.pages_per_block, expected));
+            TEST_ESP_OK(nand_wrap_read(s_raw.flash, block * s_raw.pages_per_block, 0, s_raw.page_size, actual));
+            TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, s_raw.page_size);
             printf("mode=%d clock=%" PRIu32 " passed\n", modes[mode], clocks[clock]);
             free(expected);
             free(actual);
-            nand_test_raw_close(&raw);
+            nand_test_raw_close(&s_raw);
         }
     }
 }

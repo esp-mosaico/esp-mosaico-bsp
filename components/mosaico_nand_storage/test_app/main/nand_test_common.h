@@ -22,6 +22,8 @@ typedef struct {
 esp_err_t nand_test_raw_open(nand_test_raw_t *ctx, uint32_t clock_hz, spi_nand_flash_io_mode_t mode, bool poll_short);
 void nand_test_raw_close(nand_test_raw_t *ctx);
 void nand_test_cleanup(void);
+/* Stops copy fault injection and releases its block device (test_nand_copy_faults.c). */
+void nand_copy_fault_cleanup(void);
 esp_err_t nand_test_reset(nand_test_raw_t *ctx);
 esp_err_t nand_test_wait_ready(nand_test_raw_t *ctx, uint32_t timeout_us, uint8_t *status, uint32_t *elapsed_us);
 esp_err_t nand_test_load_page(nand_test_raw_t *ctx, uint32_t page, uint8_t *status, uint32_t *elapsed_us);

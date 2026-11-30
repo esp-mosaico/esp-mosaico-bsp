@@ -46,6 +46,11 @@ struct dhara_map {
     uint8_t         gc_ratio;
     dhara_sector_t      count;
 
+    /* Local change: a recovery stopped on a transient error, which the
+     * next write, copy, trim, sync or GC resumes.
+     */
+    uint8_t         recovery_paused;
+
 #if CONFIG_DHARA_MAP_PATH_CACHE
     dhara_sector_t  prev_target;                  /* DHARA_SECTOR_NONE = invalid */
     dhara_page_t    prev_path[DHARA_RADIX_DEPTH]; /* physical page at each depth */

@@ -1,7 +1,14 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ * SPDX-License-Identifier: Apache-2.0
+ */
 #include "storage_volume.h"
 #include "esp_log.h"
+#include "esp_nand_blockdev.h"
 #include <limits.h>
+
+/* NAND parts guarantee at least 98% valid blocks over their life. */
+#define STORAGE_VOLUME_BAD_BLOCK_DIVISOR 50U
 
 /* This probe is unmounted before the VFS takes ownership. Its callbacks cannot
  * write, erase or repair media, including after a damaged superblock. */
@@ -67,9 +74,35 @@ esp_err_t storage_volume_size(esp_blockdev_handle_t source, uint64_t *bytes)
                  (unsigned long long)stored, (unsigned long long)source->geometry.disk_size);
         return ESP_ERR_INVALID_SIZE;
     }
+    /* New volumes leave the bad-block reserve unmapped, so a smaller volume is expected. */
     if (stored != source->geometry.disk_size)
-        ESP_LOGW(TAG, "Keeping NAND volume geometry: stored=%llu available=%llu",
+        ESP_LOGD(TAG, "Keeping NAND volume geometry: stored=%llu available=%llu",
                  (unsigned long long)stored, (unsigned long long)source->geometry.disk_size);
     *bytes = stored;
+    return ESP_OK;
+}
+
+esp_err_t storage_volume_format_size(esp_blockdev_handle_t source, uint64_t *bytes)
+{
+    if (!source || !bytes || !source->ops || !source->ops->ioctl)
+        return ESP_ERR_INVALID_ARG;
+    *bytes = 0;
+    esp_blockdev_cmd_arg_nand_flash_info_t info = {0};
+    esp_err_t err = source->ops->ioctl(source, ESP_BLOCKDEV_CMD_GET_NAND_FLASH_INFO, &info);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "NAND geometry query failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    /* Each later bad block shrinks Dhara's capacity by less than one block of pages. */
+    const uint64_t reserve = (uint64_t)(info.geometry.num_blocks / STORAGE_VOLUME_BAD_BLOCK_DIVISOR) * info.geometry.block_size;
+    const size_t page = source->geometry.write_size;
+    /* LittleFS needs at least the two superblock pages. */
+    if (!page || !info.geometry.block_size || info.geometry.block_size % page || source->geometry.disk_size % page ||
+        reserve + (uint64_t)page * 2U > source->geometry.disk_size) {
+        ESP_LOGE(TAG, "NAND capacity cannot hold the bad-block reserve: capacity=%llu reserve=%llu",
+                 (unsigned long long)source->geometry.disk_size, (unsigned long long)reserve);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    *bytes = source->geometry.disk_size - reserve;
     return ESP_OK;
 }

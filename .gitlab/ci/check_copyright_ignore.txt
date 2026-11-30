@@ -1,3 +1,7 @@
 examples/usb_extend_screen/main/tusb/tusb_config.h
 examples/usb_extend_screen/main/tusb/usb_descriptors.c
 examples/usb_extend_screen/main/tusb/usb_descriptors.h
+components/espressif__dhara/dhara/dhara/journal.c
+components/espressif__dhara/dhara/dhara/journal.h
+components/espressif__dhara/dhara/dhara/map.c
+components/espressif__dhara/dhara/dhara/map.h
