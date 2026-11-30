@@ -17,6 +17,7 @@ void setUp(void)
 
 void tearDown(void)
 {
+    nand_copy_fault_cleanup();
     (void)mosaico_nand_storage_unmount();
     nand_test_cleanup();
     esp_reent_cleanup();

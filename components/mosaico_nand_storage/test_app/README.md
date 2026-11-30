@@ -31,6 +31,7 @@ At the Unity menu, enter `[auto]` to run the bounded automated suite. Tests tagg
 | NAND | Corrected / uncorrectable ECC | P0 | `P0 ECC status decoding` validates the status map. Zbit does not expose its ECC parity, so real bit errors cannot be injected to verify correction |
 | NAND | Factory bad blocks | P0 | Scans every factory bad-block marker without modifying it |
 | NAND | Program / Erase failure | P0 | Protects the array and verifies failure propagation |
+| FTL | Copy / program failure before or after Program Execute | P0 | `P0 copy failing before Program Execute keeps the block`, `P0 recovery resumes at its source page after a copy failure`, `P0 copy failing after Program Execute never reprograms the page`, `P0 program failing before Program Execute keeps the block`, `P0 checkpoint failing before Program Execute is retried in place`, `P0 checkpoint failing repeatedly before Program Execute retires the block`; linker-wrapped fault injection clears the Dhara map, records bad-block marks instead of writing them, and checks that no page is programmed twice |
 | NAND | Illegal repeated program | P1 | Manual QIO characterization. Zbit: repeating identical data is harmless; different data reports program success, stores `first AND second`, and leaves the page uncorrectable |
 | NAND | OOB / spare area | P1 | Programs and reads a controlled OOB range in an expendable block |
 | Reliability | Power-loss recovery | P0 | Two-phase manual prepare/verify; physically remove power at `POWER_CUT_READY` |
