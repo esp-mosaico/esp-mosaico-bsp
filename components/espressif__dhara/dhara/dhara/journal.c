@@ -600,8 +600,17 @@ void dhara_journal_dequeue(struct dhara_journal *j)
     }
 }
 
+static void finish_recovery(struct dhara_journal *j);
+
 void dhara_journal_clear(struct dhara_journal *j)
 {
+    /* Discarded pages need no relocation, but the failing block must
+     * still be retired: a later recovery would restore the old root.
+     */
+    if (dhara_journal_in_recovery(j)) {
+        finish_recovery(j);
+    }
+
     j->tail = j->head;
     j->root = DHARA_PAGE_NONE;
     j->flags |= DHARA_JOURNAL_F_DIRTY;
@@ -713,6 +722,13 @@ static int dump_meta(struct dhara_journal *j, dhara_error_t *err)
             return 0;
         }
 
+        /* A transient failure (E_NONE) retries this block: returning it
+         * would drop the buffered metadata.
+         */
+        if (my_err == DHARA_E_NONE) {
+            continue;
+        }
+
         /* Report fatal errors */
         if (my_err != DHARA_E_BAD_BLOCK) {
             dhara_set_error(err, my_err);
@@ -800,6 +816,7 @@ static int push_meta(struct dhara_journal *j, const uint8_t *meta,
 {
     const dhara_page_t old_head = j->head;
     dhara_error_t my_err;
+    int i;
     const size_t offset =
         hdr_user_offset(j->head & ((1 << j->log2_ppc) - 1));
 
@@ -828,8 +845,19 @@ static int push_meta(struct dhara_journal *j, const uint8_t *meta,
     hdr_set_bb_current(j->page_buf, j->bb_current);
     hdr_set_bb_last(j->page_buf, j->bb_last);
 
-    if (dhara_nand_prog(j->nand, j->head + 1, j->page_buf, &my_err) < 0) {
-        return recover_from(j, my_err, err);
+    for (i = 0; dhara_nand_prog(j->nand, j->head + 1, j->page_buf,
+                                &my_err) < 0; i++) {
+        /* The user page at the head is already programmed, so a
+         * transient failure (E_NONE) can't be returned: the caller
+         * would program that page again. Retry the untouched
+         * checkpoint page, then relocate as for a bad block.
+         */
+        if ((my_err == DHARA_E_NONE) && (i + 1 < DHARA_MAX_RETRIES)) {
+            continue;
+        }
+
+        return recover_from(j, (my_err == DHARA_E_NONE) ?
+                            DHARA_E_BAD_BLOCK : my_err, err);
     }
 
     j->flags &= ~DHARA_JOURNAL_F_DIRTY;
@@ -916,4 +944,13 @@ dhara_page_t dhara_journal_next_recoverable(struct dhara_journal *j)
     }
 
     return n;
+}
+
+void dhara_journal_retry_recoverable(struct dhara_journal *j,
+                                     dhara_page_t p)
+{
+    if (p != DHARA_PAGE_NONE) {
+        j->recover_next = p;
+        j->flags &= ~DHARA_JOURNAL_F_ENUM_DONE;
+    }
 }

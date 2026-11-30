@@ -75,6 +75,7 @@ void dhara_map_init(struct dhara_map *m, const struct dhara_nand *n,
 
     dhara_journal_init(&m->journal, n, page_buf);
     m->gc_ratio = gc_ratio;
+    m->recovery_paused = 0;
 
 #if CONFIG_DHARA_MAP_PATH_CACHE
     m->prev_target = DHARA_SECTOR_NONE;
@@ -371,6 +372,7 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
         return -1;
     }
 
+    m->recovery_paused = 0;
     while (dhara_journal_in_recovery(&m->journal)) {
         dhara_page_t p = dhara_journal_next_recoverable(&m->journal);
         dhara_error_t my_err;
@@ -384,6 +386,17 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
 
         if (ret < 0) {
             if (my_err != DHARA_E_RECOVER) {
+                /* E_NONE (a transient driver failure) and E_TOO_BAD
+                 * (no good block for the head) fail before p is
+                 * programmed and leave the recovery unchanged: the
+                 * next write resumes it at p. Other errors skip p.
+                 */
+                if ((my_err == DHARA_E_NONE) ||
+                        (my_err == DHARA_E_TOO_BAD)) {
+                    dhara_journal_retry_recoverable(&m->journal, p);
+                    m->recovery_paused = 1;
+                }
+
                 dhara_set_error(err, my_err);
                 return -1;
             }
@@ -398,6 +411,18 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
     }
 
     return 0;
+}
+
+/* A recovery paused on a transient error must finish before anything
+ * else is written, so every page of the failing block is relocated.
+ */
+static int resume_recovery(struct dhara_map *m, dhara_error_t *err)
+{
+    if (!m->recovery_paused || !dhara_journal_in_recovery(&m->journal)) {
+        return 0;
+    }
+
+    return try_recover(m, DHARA_E_RECOVER, err);
 }
 
 static int auto_gc(struct dhara_map *m, dhara_error_t *err)
@@ -446,6 +471,10 @@ static int prepare_write(struct dhara_map *m, dhara_sector_t dst,
 int dhara_map_write(struct dhara_map *m, dhara_sector_t dst,
                     const uint8_t *data, dhara_error_t *err)
 {
+    if (resume_recovery(m, err) < 0) {
+        return -1;
+    }
+
     for (;;) {
         uint8_t meta[DHARA_META_SIZE];
         dhara_error_t my_err;
@@ -500,6 +529,13 @@ int dhara_map_copy_sector(struct dhara_map *m, dhara_sector_t src,
 {
     dhara_error_t my_err;
     dhara_page_t p;
+
+    /* Before the lookup: finishing a recovery retires the block p may
+     * be on.
+     */
+    if (resume_recovery(m, err) < 0) {
+        return -1;
+    }
 
     if (dhara_map_find(m, src, &p, &my_err) < 0) {
         if (my_err == DHARA_E_NOT_FOUND) {
@@ -588,6 +624,9 @@ int dhara_map_trim(struct dhara_map *m, dhara_sector_t s, dhara_error_t *err)
         dhara_set_error(err, lookup_error);
         return -1;
     }
+    if (resume_recovery(m, err) < 0) {
+        return -1;
+    }
     for (;;) {
         dhara_error_t my_err;
 
@@ -609,6 +648,10 @@ int dhara_map_trim(struct dhara_map *m, dhara_sector_t s, dhara_error_t *err)
 
 int dhara_map_sync(struct dhara_map *m, dhara_error_t *err)
 {
+    if (resume_recovery(m, err) < 0) {
+        return -1;
+    }
+
     while (!dhara_journal_is_clean(&m->journal)) {
         dhara_page_t p = dhara_journal_peek(&m->journal);
         dhara_error_t my_err;
@@ -633,6 +676,10 @@ int dhara_map_sync(struct dhara_map *m, dhara_error_t *err)
 
 int dhara_map_gc(struct dhara_map *m, dhara_error_t *err)
 {
+    if (resume_recovery(m, err) < 0) {
+        return -1;
+    }
+
     if (!m->count) {
         return 0;
     }

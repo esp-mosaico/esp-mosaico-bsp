@@ -253,4 +253,12 @@ static inline int dhara_journal_in_recovery(const struct dhara_journal *j)
 
 dhara_page_t dhara_journal_next_recoverable(struct dhara_journal *j);
 
+/* Make the next call to dhara_journal_next_recoverable() return p, the
+ * page it last returned, again (DHARA_PAGE_NONE: no change). Only valid
+ * if relocating p failed before p was programmed and without restarting
+ * the recovery.
+ */
+void dhara_journal_retry_recoverable(struct dhara_journal *j,
+                                     dhara_page_t p);
+
 #endif
