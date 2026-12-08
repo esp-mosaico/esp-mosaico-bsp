@@ -1,0 +1,26 @@
+dependencies:
+  idf: ">=6.2"
+  esp-mosaico-bsp:
+    path: ../../../components/esp-mosaico-bsp
+  mosaico_module_mgr:
+    path: ../../../components/mosaico_module_mgr
+  mosaico_module_key_array:
+    path: ../../../components/mosaico_module_key_array
+  mosaico_module_rotary_knob:
+    path: ../../../components/mosaico_module_rotary_knob
+  mosaico_module_lighting_ctrl_1:
+    path: ../../../components/mosaico_module_lighting_ctrl_1
+  mosaico_module_lighting_ctrl_2:
+    path: ../../../components/mosaico_module_lighting_ctrl_2
+  mosaico_module_side_power:
+    path: ../../../components/mosaico_module_side_power
+  mosaico_module_touch_exp:
+    path: ../../../components/mosaico_module_touch_exp
+  mosaico_module_motion_ctrl:
+    path: ../../../components/mosaico_module_motion_ctrl
+  mosaico_module_ir_env:
+    path: ../../../components/mosaico_module_ir_env
+  mosaico_module_drive_gen:
+    path: ../../../components/mosaico_module_drive_gen
+  mosaico_module_dual_nfc:
+    path: ../../../components/mosaico_module_dual_nfc

@@ -1,0 +1,19 @@
+version: "0.1.0"
+description: IR transceiver (38 kHz NEC TX/RX), AHT30 temperature/humidity, and ALS-PT243 ambient light driver for ESP-Mosaico (Module IR & Environmental Sensing)
+license: Apache-2.0
+
+targets:
+  - esp32s31
+
+dependencies:
+  idf: ">=6.2"
+
+  esp-mosaico-bsp:
+    version: "^0.2"
+    public: true
+    override_path: ../esp-mosaico-bsp
+
+  mosaico_module_mgr:
+    version: "^0.1"
+    public: true
+    override_path: ../mosaico_module_mgr

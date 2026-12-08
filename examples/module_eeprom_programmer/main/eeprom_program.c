@@ -29,6 +29,16 @@ static const eeprom_board_profile_t s_profiles[] = {
     {"Relay Board", MOSAICO_BOARD_TYPE_RELAY, 1, "RelayBoard"},
     {"IO Test Board", 0x15, 1, "IoTestBoard"},
     {"Interaction Board", MOSAICO_BOARD_TYPE_INTERACT, 1, "InteractionBoard"},
+    {"Module Key Array", MOSAICO_BOARD_TYPE_KEY_ARRAY, 1, "ModuleKeyArray"},
+    {"Module Rotary Knob", MOSAICO_BOARD_TYPE_ROTARY_KNOB, 1, "ModuleRotaryKnob"},
+    {"Module Lighting Control 1", MOSAICO_BOARD_TYPE_LIGHTING_CTRL, 1, "ModuleLightingCtrl1"},
+    {"Module Lighting Control 2", MOSAICO_BOARD_TYPE_LIGHTING_CTRL, 2, "ModuleLightingCtrl2"},
+    {"Module Side Power", MOSAICO_BOARD_TYPE_SIDE_POWER, 1, "ModuleSidePower"},
+    {"Module Touch Expansion", MOSAICO_BOARD_TYPE_TOUCH_EXP, 1, "ModuleTouchExpansion"},
+    {"Module Motion Control", MOSAICO_BOARD_TYPE_MOTION_CTRL, 1, "ModuleMotionControl"},
+    {"Module IR & Env Sensing", MOSAICO_BOARD_TYPE_IR_ENV, 1, "ModuleIrEnvSensing"},
+    {"Module Drive & Generate", MOSAICO_BOARD_TYPE_DRIVE_GEN, 1, "ModuleDriveGenerate"},
+    {"Module Dual-Mode NFC", MOSAICO_BOARD_TYPE_DUAL_NFC, 1, "ModuleDualModeNfc"},
 };
 
 size_t eeprom_program_profile_count(void)

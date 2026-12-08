@@ -305,6 +305,24 @@ const char *mosaico_module_mgr_type_to_name(mosaico_board_type_t type)
         return "Display";
     case MOSAICO_BOARD_TYPE_IO_EXP:
         return "I/O Expansion";
+    case MOSAICO_BOARD_TYPE_KEY_ARRAY:
+        return "Key Array";
+    case MOSAICO_BOARD_TYPE_ROTARY_KNOB:
+        return "Rotary Knob";
+    case MOSAICO_BOARD_TYPE_LIGHTING_CTRL:
+        return "Lighting Control";
+    case MOSAICO_BOARD_TYPE_SIDE_POWER:
+        return "Side Power";
+    case MOSAICO_BOARD_TYPE_TOUCH_EXP:
+        return "Touch Expansion";
+    case MOSAICO_BOARD_TYPE_MOTION_CTRL:
+        return "Motion Control";
+    case MOSAICO_BOARD_TYPE_IR_ENV:
+        return "IR & Environmental Sensing";
+    case MOSAICO_BOARD_TYPE_DRIVE_GEN:
+        return "Drive & Generate";
+    case MOSAICO_BOARD_TYPE_DUAL_NFC:
+        return "Dual-Mode NFC";
     default:
         return "Unknown";
     }
@@ -998,7 +1016,11 @@ static bool claim_matches_locked(const slot_state_t *state, const mosaico_module
         return false;
     }
     if (state->info.descriptor_state == MOSAICO_MODULE_DESCRIPTOR_VALID) {
-        return state->info.eeprom.board_type == (uint8_t)config->expected_type;
+        if (state->info.eeprom.board_type != (uint8_t)config->expected_type) {
+            return false;
+        }
+        return config->expected_board_id == 0 ||
+               state->info.eeprom.board_id == config->expected_board_id;
     }
     return state->info.descriptor_state == MOSAICO_MODULE_DESCRIPTOR_INVALID &&
            (config->flags & MOSAICO_MODULE_CLAIM_ALLOW_INVALID_DESCRIPTOR);

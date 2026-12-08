@@ -64,6 +64,8 @@ static const bsp_subboard_gpio_pair_t s_gpio_pairs[] = {
     {GPIO_NUM_18, GPIO_NUM_54},
     {GPIO_NUM_19, GPIO_NUM_52},
     {GPIO_NUM_55, GPIO_NUM_49},
+    {GPIO_NUM_33, GPIO_NUM_59}, /* H13: USJ_DN <-> RX0 */
+    {GPIO_NUM_34, GPIO_NUM_58}, /* H15: USJ_DP <-> TX0 */
 };
 
 static portMUX_TYPE s_resource_lock = portMUX_INITIALIZER_UNLOCKED;

@@ -1,0 +1,17 @@
+# Mosaico Motion Control Module
+
+`mosaico_module_motion_ctrl` discovers and claims a **Module Motion Control** (`MOSAICO_BOARD_TYPE_MOTION_CTRL`) subboard through `mosaico_module_mgr`.
+
+## Hardware Summary
+
+- **Dual H-bridge DC motor driver (`U500`, `DRV8833PWPR`)**:
+  - Motor A (`CN2`): `AIN1` on pin 8 (left `GPIO12`, right `GPIO10`), `AIN2` on pin 6 (left `GPIO13`, right `GPIO11`).
+  - Motor B (`CN1`): `BIN1` on pin 2 (left `GPIO53`, right `GPIO46`), `BIN2` on pin 4 (left `GPIO48`, right `GPIO47`).
+  - Hardware current limit set to 1.0 A per bridge via 200 mOhm sense resistors; driven by `MCPWM` at 20 kHz.
+- **4x 50 Hz servo headers (`SERVO1..SERVO4`)**:
+  - `SERVO1` (`J505`): pin 12 (left `GPIO4`, right `GPIO5`)
+  - `SERVO2` (`J502`): pin 11 (left `GPIO15`, right `GPIO38`)
+  - `SERVO3` (`J504`): pin 13 (left `GPIO33` / `USJ_DN`, right `GPIO59` / `U0RXD`)
+  - `SERVO4` (`J501`): pin 15 (left `GPIO34` / `USJ_DP`, right `GPIO58` / `U0TXD`)
+  - Driven by 14-bit `LEDC` channels at 50 Hz. Use `servo_enable_mask = 0x03` to leave `SERVO3/4` console pins untouched when debugging over USB/UART0.
+- **Power stage**: `SY7088` 5 V boost converter with `TL431B` + `AO3401A` 5.5 V active regeneration clamp and pass-through Side Power header (`U1`).

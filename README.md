@@ -119,6 +119,16 @@ File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overr
 | [`mosaico_module_thermal`](components/mosaico_module_thermal) | MLX90640 thermal imaging with complete frame acquisition, bad pixel correction, and timeout handling | Left or right, one module on the shared bus |
 | [`mosaico_module_relay`](components/mosaico_module_relay) | Four-channel active-high relay control with inactive startup and explicit slot ownership | Left or right |
 | [`mosaico_module_matrix_led`](components/mosaico_module_matrix_led) | 8 x 8 WS2812 matrix with buffered pixel writes and RMT DMA output | Left or right |
+| [`mosaico_module_key_array`](components/mosaico_module_key_array) | 74HC138-decoded 4 x 4 diode-isolated key matrix with 16 WS2812B backlight LEDs | Left or right |
+| [`mosaico_module_rotary_knob`](components/mosaico_module_rotary_knob) | EC11 quadrature rotary encoder with push switch and 6-LED WS2812B ring | Left or right |
+| [`mosaico_module_lighting_ctrl_1`](components/mosaico_module_lighting_ctrl_1) | Module Lighting Control (`board_id = 1`): 4 x 4 WS2812B matrix, external addressable strip, and 3-channel MOSFET PWM | Left or right |
+| [`mosaico_module_lighting_ctrl_2`](components/mosaico_module_lighting_ctrl_2) | Module Lighting Control (`board_id = 2`): dual-HTR3229 16 x 16 PWM LED matrix, external strip, and 3-channel MOSFET PWM | Left or right, one module on the shared bus |
+| [`mosaico_module_side_power`](components/mosaico_module_side_power) | Side Power battery rail (`BAT+`) ADC telemetry and Li-ion / 2x AA state-of-charge estimation | Left or right |
+| [`mosaico_module_touch_exp`](components/mosaico_module_touch_exp) | 8-channel capacitive touch, 4 x 4 cross-pad, 4-screw dual-hand resistor bridge, and 8 WS2812B LEDs | Left only |
+| [`mosaico_module_motion_ctrl`](components/mosaico_module_motion_ctrl) | Dual DRV8833 DC motor H-bridges (MCPWM) and four 50 Hz servo channels (LEDC) | Left or right |
+| [`mosaico_module_ir_env`](components/mosaico_module_ir_env) | AHT30 temperature/humidity, ALS-PT243 ambient light, 38 kHz NEC/raw IR learning & replay, and optical self-loopback test | Left or right, one module on the shared bus |
+| [`mosaico_module_drive_gen`](components/mosaico_module_drive_gen) | TMI8837 N20 motor drive / harvest hardware interlock, quadrature encoder, and 0.47 F supercap monitor | Left or right |
+| [`mosaico_module_dual_nfc`](components/mosaico_module_dual_nfc) | FSV9512 (PN512-compatible) 13.56 MHz ISO14443A Reader/Writer and Type 2 Tag Card Emulation | Left or right, one module on the shared bus |
 
 The two slots share the subboard I2C bus and other board resources. `mosaico_module_mgr` validates EEPROM descriptors, reports presence and ownership changes, and provides exclusive slot claims. Camera, Joystick, and Interaction drivers discover and claim their slots automatically. The Matrix LED and Relay drivers take an explicit slot; the application must enable board power, claim the slot, and release it after deleting the driver, as shown in [`relay_control`](examples/relay_control) and [`matrix_rgb_led`](examples/matrix_rgb_led).
 
@@ -168,10 +178,11 @@ These examples use a Camera module in the left expansion slot through `mosaico_m
 | [`thermal_camera`](examples/thermal_camera) | Thermal module discovery, temperature display, and reconnection retries | One MLX90640 module with a valid EEPROM descriptor |
 | [`relay_control`](examples/relay_control) | Four-channel touch console, all-on/all-off toggle, and module discovery | One Relay module with a valid EEPROM descriptor in either slot |
 | [`matrix_rgb_led`](examples/matrix_rgb_led) | Eight looping 8 x 8 RGB animations with LCD preview, slot discovery, and hot-plug recovery | One Matrix LED module with a valid EEPROM descriptor in either slot |
+| [`education_kit_demo`](examples/education_kit_demo) | Original `esp-mosaico` Education Kit Hub and module-page UI, migrated intact to the driver layer. It reads both slot EEPROM descriptors and opens the matching driver-backed page; EEPROM writing is intentionally excluded. | Any supported programmed module in either slot (Touch Expansion is left-slot only) |
 | [`module_slot_scan`](examples/module_slot_scan) | Split-screen slot monitor with left-slot camera preview, Interaction controls, and names for other identified modules | Modules to insert or remove from the two slots |
 | [`module_eeprom_programmer`](examples/module_eeprom_programmer) | Touchscreen selection, writing, and read-back verification of AT24C02 module descriptors | One module at a time; manufacturing/provisioning tool |
 
-The EEPROM programmer writes only after **Start Write** is tapped. Its current profiles are Camera, Button LED, Sensor, TOF, Matrix LED, Thermal, Relay, IO Test, and Interaction; it does not currently offer a Joystick profile.
+The EEPROM programmer writes only after **Start Write** is tapped. It includes profiles for all standard and education-kit expansion modules (including both `board_id = 1` and `board_id = 2` variants of Module Lighting Control).
 
 ### Multi-device interaction
 

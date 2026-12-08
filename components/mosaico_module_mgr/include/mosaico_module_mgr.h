@@ -52,9 +52,18 @@ typedef enum {
     MOSAICO_BOARD_TYPE_IO_EXP      = 0x09, /*!< I/O expansion board. */
     MOSAICO_BOARD_TYPE_TOF         = 0x10, /*!< Time-of-flight board. */
     MOSAICO_BOARD_TYPE_MATRIX_LED  = 0x11, /*!< Matrix LED board. */
-    MOSAICO_BOARD_TYPE_THERMAL     = 0x12, /*!< Thermal imaging board. */
-    MOSAICO_BOARD_TYPE_RELAY       = 0x13, /*!< Relay board. */
-    MOSAICO_BOARD_TYPE_INTERACT    = 0x16, /*!< Interaction board. */
+    MOSAICO_BOARD_TYPE_THERMAL       = 0x12, /*!< Thermal imaging board. */
+    MOSAICO_BOARD_TYPE_RELAY         = 0x13, /*!< Relay board. */
+    MOSAICO_BOARD_TYPE_INTERACT      = 0x16, /*!< Interaction board. */
+    MOSAICO_BOARD_TYPE_KEY_ARRAY     = 0x20, /*!< Key array module (Module Key Array). */
+    MOSAICO_BOARD_TYPE_ROTARY_KNOB   = 0x21, /*!< Rotary knob module (Module Rotary Knob). */
+    MOSAICO_BOARD_TYPE_LIGHTING_CTRL = 0x22, /*!< Lighting control module (Module Lighting Control). */
+    MOSAICO_BOARD_TYPE_SIDE_POWER    = 0x23, /*!< Side power module (Module Side Power). */
+    MOSAICO_BOARD_TYPE_TOUCH_EXP     = 0x24, /*!< Touch expansion module (Module Touch Expansion). */
+    MOSAICO_BOARD_TYPE_MOTION_CTRL   = 0x25, /*!< Motion control module (Module Motion Control). */
+    MOSAICO_BOARD_TYPE_IR_ENV        = 0x26, /*!< IR & environmental sensing module (Module IR & Environmental Sensing). */
+    MOSAICO_BOARD_TYPE_DRIVE_GEN     = 0x27, /*!< Drive & generate module (Module Drive & Generate). */
+    MOSAICO_BOARD_TYPE_DUAL_NFC      = 0x28, /*!< Dual-mode NFC module (Module Dual-Mode NFC). */
 } mosaico_board_type_t;
 
 /** @brief Debounced module presence state. */
@@ -136,6 +145,7 @@ typedef enum {
 /** @brief Module claim configuration. */
 typedef struct {
     mosaico_board_type_t expected_type; /*!< Required board type for a valid descriptor. */
+    uint16_t expected_board_id;         /*!< Required board_id, or zero to match any board_id. */
     mosaico_module_mgr_slot_t slot;     /*!< Explicit slot or @ref MOSAICO_MODULE_MGR_SLOT_AUTO. */
     uint32_t timeout_ms;                /*!< Wait timeout in milliseconds; zero performs one attempt. */
     uint32_t flags;                     /*!< Bitwise OR of @ref mosaico_module_claim_flag_t. */

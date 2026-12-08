@@ -31,7 +31,7 @@ Download `module_eeprom_programmer-<commit SHA>` from **Artifacts** in a success
 3. Tap **Start Write**.
 4. Check for **Write and verify OK** after the EEPROM is read back and compared.
 
-Supported profiles: Camera, Button LED, Sensor, TOF, Matrix LED, Thermal, Relay, IO Test, and Interaction.
+Supported profiles: Camera, Button LED, Sensor, TOF, Matrix LED, Thermal, Relay, IO Test, Interaction, Module Key Array, Module Rotary Knob, Module Lighting Control (board_id 1 & 2), Module Side Power, Module Touch Expansion, Module Motion Control, Module IR & Environmental Sensing, Module Drive & Generate, and Module Dual-Mode NFC.
 
 The example probes `0x50` first, then `0x51` if no device responds. It does not write automatically at startup.
 
