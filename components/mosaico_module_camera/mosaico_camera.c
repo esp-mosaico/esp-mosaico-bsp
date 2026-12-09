@@ -35,6 +35,8 @@ static const char *TAG = "mosaico_camera";
 
 #define CAMERA_MAX_BUFFER_COUNT        8U
 #define CAMERA_PWDN_WAKE_DELAY_MS      20U
+#define CAMERA_RESET_HOLD_MS           10U
+#define CAMERA_RESET_SETTLE_MS         20U
 #define CAMERA_XCLK_STABILIZATION_MS   20U
 #define CAMERA_SCCB_FREQ_HZ            100000U
 #define OV3640_PID_1                   0x364CU
@@ -96,6 +98,7 @@ struct mosaico_camera_t {
     bool streaming;
     bool power_down;
     bool pwdn_configured;
+    bool reset_configured;
     bool resume_stream_after_wake;
     bool tuning_applied;
     esp_cam_sensor_id_t sensor_id;
@@ -527,6 +530,11 @@ static esp_err_t release_resources(mosaico_camera_handle_t camera)
         ESP_RETURN_ON_ERROR(sleep_ret, TAG, "sleep after deinit failed");
     }
 
+    /* Keep reset asserted only after teardown has finished accessing SCCB. */
+    if (camera->reset_configured) {
+        ESP_RETURN_ON_ERROR(gpio_set_level(camera->hardware.reset_io, 0), TAG, "assert camera reset during cleanup failed");
+    }
+
     if (camera->hardware_claimed) {
         ret = camera_hardware_release(BSP_SUBBOARD_SLOT_LEFT);
         if (ret != ESP_OK) {
@@ -534,6 +542,8 @@ static esp_err_t release_resources(mosaico_camera_handle_t camera)
             return ret;
         }
         camera->hardware_claimed = false;
+        camera->pwdn_configured = false;
+        camera->reset_configured = false;
     }
 
     if (camera->subboard_claimed) {
@@ -550,6 +560,18 @@ static esp_err_t release_resources(mosaico_camera_handle_t camera)
 
 static esp_err_t initialize_video_device(mosaico_camera_handle_t camera)
 {
+    const gpio_config_t reset_config = {
+        .pin_bit_mask = BIT64(camera->hardware.reset_io),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    /* Hold active-low RESET throughout the PWDN pulse and oscillator settling. */
+    ESP_RETURN_ON_ERROR(gpio_set_level(camera->hardware.reset_io, 0), TAG, "preset camera reset failed");
+    ESP_RETURN_ON_ERROR(gpio_config(&reset_config), TAG, "configure camera reset failed");
+    camera->reset_configured = true;
+    ESP_RETURN_ON_ERROR(gpio_sleep_sel_dis(camera->hardware.reset_io), TAG, "disable reset sleep override failed");
     const gpio_config_t pwdn_config = {
         .pin_bit_mask = BIT64(camera->hardware.pwdn_io),
         .mode = GPIO_MODE_OUTPUT,
@@ -557,11 +579,18 @@ static esp_err_t initialize_video_device(mosaico_camera_handle_t camera)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_RETURN_ON_ERROR(gpio_set_level(camera->hardware.pwdn_io, 0), TAG, "preset PWDN normal failed");
+    ESP_RETURN_ON_ERROR(gpio_set_level(camera->hardware.pwdn_io, 1), TAG, "preset PWDN sleep failed");
     ESP_RETURN_ON_ERROR(gpio_config(&pwdn_config), TAG, "configure PWDN failed");
     camera->pwdn_configured = true;
+    camera->power_down = true;
     ESP_RETURN_ON_ERROR(gpio_sleep_sel_dis(camera->hardware.pwdn_io), TAG, "disable PWDN sleep override failed");
-    vTaskDelay(pdMS_TO_TICKS(CAMERA_PWDN_WAKE_DELAY_MS));
+    /* One extra tick guarantees the minimum wait across tick boundaries. */
+    vTaskDelay(pdMS_TO_TICKS(CAMERA_RESET_HOLD_MS) + 1);
+    ESP_RETURN_ON_ERROR(gpio_set_level(camera->hardware.pwdn_io, 0), TAG, "wake camera during reset failed");
+    camera->power_down = false;
+    vTaskDelay(pdMS_TO_TICKS(CAMERA_PWDN_WAKE_DELAY_MS) + 1);
+    ESP_RETURN_ON_ERROR(gpio_set_level(camera->hardware.reset_io, 1), TAG, "release camera reset failed");
+    vTaskDelay(pdMS_TO_TICKS(CAMERA_RESET_SETTLE_MS) + 1);
     esp_cam_ctlr_dvp_pin_config_t pins = {
         .data_width = CAM_CTLR_DATA_WIDTH_8,
         .data_io = {
@@ -581,7 +610,8 @@ static esp_err_t initialize_video_device(mosaico_camera_handle_t camera)
             .i2c_handle = bsp_subboard_get_i2c_bus(),
             .freq = camera->hardware.sccb_freq_hz,
         },
-        .reset_pin = camera->hardware.reset_io,
+        /* Module owns active-low CAM_RESET; sensor probing must not toggle it. */
+        .reset_pin = GPIO_NUM_NC,
         /* Module owns CAM_PWDN: 0 normal, 1 sleep (including SC101IOT). */
         .pwdn_pin = GPIO_NUM_NC,
         .dvp_pin = pins,
