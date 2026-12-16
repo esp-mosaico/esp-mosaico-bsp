@@ -6,7 +6,11 @@
 #include <stdint.h>
 #include "bsp/esp_mosaico.h"
 #include "driver/gpio.h"
+#if CONFIG_BSP_LCD_QSPI_PARLIO
+#include "co5300_parlio.h"
+#else
 #include "driver/spi_master.h"
+#endif
 #include "esp_check.h"
 #include "esp_lcd_co5300.h"
 #include "esp_lcd_panel_io.h"
@@ -31,7 +35,6 @@ static lv_indev_t *s_input;
 #endif
 static bsp_display_config_t s_config;
 static bool s_config_valid;
-static bool s_spi_bus_initialized;
 #if CONFIG_BSP_DISPLAY_LVGL_ENABLE
 static bool s_display_paused;
 #endif
@@ -244,28 +247,21 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     const gpio_num_t lcd_scl = v1_0 ? BSP_LCD_SCL_V1_0 : BSP_LCD_SCL_V1_2;
     const gpio_num_t lcd_rst = v1_0 ? BSP_LCD_RST_V1_0 : BSP_LCD_RST_V1_2;
 
+#if CONFIG_BSP_LCD_QSPI_PARLIO
+    esp_err_t ret = co5300_new_parlio_io(lcd_scl, &s_panel_io);
+#else
     // ESP-IDF 6.2 submits the entire color buffer as one SPI transaction.
     const spi_bus_config_t bus_config = CO5300_PANEL_BUS_QSPI_CONFIG(
         lcd_scl, BSP_LCD_DATA0, BSP_LCD_DATA1, BSP_LCD_DATA2, BSP_LCD_DATA3,
         BSP_LCD_H_RES * BSP_LCD_V_RES * BSP_LCD_BITS_PER_PIXEL / 8);
     ESP_RETURN_ON_ERROR(spi_bus_initialize(BSP_LCD_SPI_HOST, &bus_config, SPI_DMA_CH_AUTO), TAG,
                         "initialize CO5300 QSPI bus failed");
-    s_spi_bus_initialized = true;
-    esp_err_t ret = apply_qspi_bus_drive_cap(lcd_scl);
-    if (ret != ESP_OK) {
-        spi_bus_free(BSP_LCD_SPI_HOST);
-        s_spi_bus_initialized = false;
-        return ret;
-    }
-
     esp_lcd_panel_io_spi_config_t io_config = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
     io_config.flags.psram_dma_direct = true;
-    ret = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BSP_LCD_SPI_HOST, &io_config, &s_panel_io);
-    if (ret != ESP_OK) {
-        spi_bus_free(BSP_LCD_SPI_HOST);
-        s_spi_bus_initialized = false;
-        return ret;
-    }
+    esp_err_t ret = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BSP_LCD_SPI_HOST, &io_config, &s_panel_io);
+#endif
+    ESP_GOTO_ON_ERROR(ret, free_bus, TAG, "create CO5300 panel IO failed");
+    ESP_GOTO_ON_ERROR(apply_qspi_bus_drive_cap(lcd_scl), free_io, TAG, "set QSPI drive strength failed");
     const co5300_vendor_config_t vendor_config = {
         .init_cmds = boot_panel_ready ? s_handoff_init : s_vendor_init,
         .init_cmds_size = boot_panel_ready
@@ -279,14 +275,8 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
         .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
         .vendor_config = (void *)&vendor_config,
     };
-    ret = esp_lcd_new_panel_co5300(s_panel_io, &panel_config, &s_panel);
-    if (ret != ESP_OK) {
-        esp_lcd_panel_io_del(s_panel_io);
-        s_panel_io = NULL;
-        spi_bus_free(BSP_LCD_SPI_HOST);
-        s_spi_bus_initialized = false;
-        return ret;
-    }
+    ESP_GOTO_ON_ERROR(esp_lcd_new_panel_co5300(s_panel_io, &panel_config, &s_panel), free_io, TAG,
+                      "create CO5300 panel failed");
     if (!boot_panel_ready) {
         ESP_GOTO_ON_ERROR(esp_lcd_panel_reset(s_panel), fail, TAG, "reset CO5300 failed");
     }
@@ -313,12 +303,13 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
 fail:
     esp_lcd_panel_del(s_panel);
     s_panel = NULL;
+free_io:
     esp_lcd_panel_io_del(s_panel_io);
     s_panel_io = NULL;
-    if (s_spi_bus_initialized) {
-        spi_bus_free(BSP_LCD_SPI_HOST);
-        s_spi_bus_initialized = false;
-    }
+free_bus:
+#if !CONFIG_BSP_LCD_QSPI_PARLIO
+    spi_bus_free(BSP_LCD_SPI_HOST);
+#endif
     return ret;
 }
 
@@ -593,7 +584,7 @@ esp_err_t bsp_display_off(void)
 
 esp_err_t bsp_display_isolate_cs(void)
 {
-    /* SPI still drives CS high after the last transaction. A driven pad leaks
+    /* The QSPI controller still drives CS high after the last transaction. A driven pad leaks
      * into the panel once VCC_3V3 is cut or the MCU enters deep sleep. */
     gpio_reset_pin(BSP_LCD_CS);
     const gpio_config_t config = {
