@@ -1,0 +1,8 @@
+version: "0.1.0"
+description: Portable C cross-screen edge swipe detector for ESP-Mosaico magnetic walls
+license: Apache-2.0
+
+dependencies:
+  idf: ">=5.5"
+  mosaico_wall_layout:
+    override_path: ../mosaico_wall_layout

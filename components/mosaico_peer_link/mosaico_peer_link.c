@@ -13,6 +13,7 @@
 #include "esp_netif.h"
 #include "esp_now.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -52,6 +53,7 @@ typedef struct {
     QueueHandle_t receive_queue;
     QueueHandle_t diagnostic_queue;
     SemaphoreHandle_t send_lock;
+    SemaphoreHandle_t tx_done;
     TaskHandle_t worker_task;
     mosaico_peer_receive_cb_t receive_cb;
     void *user_ctx;
@@ -59,6 +61,7 @@ typedef struct {
     uint32_t boot_id;
     uint32_t network_id;
     uint32_t sequence;
+    uint8_t default_copies;
     bool running;
     bool wifi_owned;
     bool netif_owned;
@@ -85,6 +88,26 @@ static void mac_from_device_id(uint64_t device_id, uint8_t mac[6])
     }
 }
 
+static void configure_peer_rate(const uint8_t mac[6])
+{
+    esp_now_rate_config_t rate_cfg = {
+        .phymode = WIFI_PHY_MODE_11G,
+        .rate = WIFI_PHY_RATE_6M,
+        .ersu = false,
+        .dcm = false,
+    };
+    (void)esp_now_set_peer_rate_config(mac, &rate_cfg);
+}
+
+static void send_callback(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
+{
+    (void)tx_info;
+    (void)status;
+    if (s_link.tx_done) {
+        xSemaphoreGive(s_link.tx_done);
+    }
+}
+
 static esp_err_t ensure_unicast_peer(uint64_t device_id, uint8_t mac[6])
 {
     mac_from_device_id(device_id, mac);
@@ -98,7 +121,11 @@ static esp_err_t ensure_unicast_peer(uint64_t device_id, uint8_t mac[6])
     };
     memcpy(peer.peer_addr, mac, sizeof(peer.peer_addr));
     const esp_err_t ret = esp_now_add_peer(&peer);
-    return ret == ESP_ERR_ESPNOW_EXIST ? ESP_OK : ret;
+    if (ret == ESP_OK || ret == ESP_ERR_ESPNOW_EXIST) {
+        configure_peer_rate(mac);
+        return ESP_OK;
+    }
+    return ret;
 }
 
 static bool decode_message(
@@ -155,6 +182,7 @@ static void receive_callback(
     }
     memcpy(item.source_mac, info->src_addr, sizeof(item.source_mac));
     item.rssi = info->rx_ctrl ? info->rx_ctrl->rssi : INT8_MIN;
+    item.message.rx_us = esp_timer_get_time();
     QueueHandle_t queue = item.message.type == MOSAICO_PEER_MSG_DIAGNOSTIC ?
                           s_link.diagnostic_queue : s_link.receive_queue;
     if (xQueueSend(queue, &item, 0) != pdTRUE) {
@@ -194,7 +222,7 @@ static void receive_worker(void *arg)
     vTaskDelete(NULL);
 }
 
-static esp_err_t start_wifi(uint8_t channel)
+static esp_err_t start_wifi(uint8_t channel, const char country[3])
 {
     esp_err_t ret = nvs_flash_init();
     if (ret != ESP_OK) {
@@ -231,6 +259,13 @@ static esp_err_t start_wifi(uint8_t channel)
     if (ret != ESP_OK && ret != ESP_ERR_WIFI_NOT_STOPPED) {
         return ret;
     }
+    if (country && country[0]) {
+        ESP_RETURN_ON_ERROR(esp_wifi_set_country_code(country, true), TAG,
+                            "set Wi-Fi country code failed");
+    } else if (channel >= 12) {
+        ESP_LOGE(TAG, "channel %u requires an explicit regulatory country code", (unsigned)channel);
+        return ESP_ERR_INVALID_ARG;
+    }
     return esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 }
 
@@ -264,18 +299,20 @@ esp_err_t mosaico_peer_link_init(
     s_link.receive_cb = receive_cb;
     s_link.user_ctx = user_ctx;
     s_link.network_id = active.network_id;
+    s_link.default_copies = active.copies ? active.copies : 1;
     esp_err_t ret = ESP_OK;
     s_link.receive_queue = xQueueCreate(active.receive_queue_depth, sizeof(peer_rx_item_t));
     s_link.diagnostic_queue = xQueueCreate(
         active.receive_queue_depth, sizeof(peer_rx_item_t));
     s_link.send_lock = xSemaphoreCreateMutex();
-    if (!s_link.receive_queue || !s_link.diagnostic_queue || !s_link.send_lock) {
+    s_link.tx_done = xSemaphoreCreateBinary();
+    if (!s_link.receive_queue || !s_link.diagnostic_queue || !s_link.send_lock || !s_link.tx_done) {
         ESP_LOGE(TAG, "create receive queues failed");
         ret = ESP_ERR_NO_MEM;
         goto fail;
     }
 
-    ret = active.manage_wifi ? start_wifi(active.channel) :
+    ret = active.manage_wifi ? start_wifi(active.channel, active.country) :
         verify_existing_wifi(active.channel);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "prepare Wi-Fi failed: managed=%d channel=%u error=%s",
@@ -293,6 +330,7 @@ esp_err_t mosaico_peer_link_init(
         esp_now_deinit();
         goto fail;
     }
+    (void)esp_now_register_send_cb(send_callback);
 
     const esp_now_peer_info_t broadcast_peer = {
         /* Channel 0 follows the fixed active STA channel. */
@@ -305,10 +343,12 @@ esp_err_t mosaico_peer_link_init(
     ret = esp_now_add_peer(&peer);
     if (ret != ESP_OK && ret != ESP_ERR_ESPNOW_EXIST) {
         ESP_LOGE(TAG, "add broadcast peer failed: %s", esp_err_to_name(ret));
+        esp_now_unregister_send_cb();
         esp_now_unregister_recv_cb();
         esp_now_deinit();
         goto fail;
     }
+    configure_peer_rate(s_broadcast_mac);
 
     uint8_t mac[6];
     ret = esp_wifi_get_mac(WIFI_IF_STA, mac);
@@ -351,6 +391,9 @@ fail:
     if (s_link.receive_queue) {
         vQueueDelete(s_link.receive_queue);
     }
+    if (s_link.tx_done) {
+        vSemaphoreDelete(s_link.tx_done);
+    }
     if (s_link.send_lock) {
         vSemaphoreDelete(s_link.send_lock);
     }
@@ -365,6 +408,7 @@ esp_err_t mosaico_peer_link_deinit(void)
     }
     s_link.running = false;
     xTaskNotifyGive(s_link.worker_task);
+    (void)esp_now_unregister_send_cb();
     ESP_RETURN_ON_ERROR(esp_now_unregister_recv_cb(), TAG, "unregister receive callback failed");
     ESP_RETURN_ON_ERROR(esp_now_deinit(), TAG, "deinitialize ESP-NOW failed");
     if (s_link.wifi_owned) {
@@ -379,6 +423,7 @@ esp_err_t mosaico_peer_link_deinit(void)
     }
     vQueueDelete(s_link.diagnostic_queue);
     vQueueDelete(s_link.receive_queue);
+    vSemaphoreDelete(s_link.tx_done);
     vSemaphoreDelete(s_link.send_lock);
     memset(&s_link, 0, sizeof(s_link));
     ESP_LOGI(TAG, "stopped");
@@ -409,7 +454,7 @@ esp_err_t mosaico_peer_link_send_broadcast(
         payload, payload_len);
 }
 
-esp_err_t mosaico_peer_link_send_broadcast_to(
+static esp_err_t send_frame(
     mosaico_peer_message_type_t type,
     uint64_t target_id,
     uint32_t session_id,
@@ -417,7 +462,8 @@ esp_err_t mosaico_peer_link_send_broadcast_to(
     mosaico_edge_t peer_edge,
     uint16_t relative_rotation,
     const void *payload,
-    size_t payload_len)
+    size_t payload_len,
+    uint8_t copies)
 {
     ESP_RETURN_ON_FALSE(s_link.running, ESP_ERR_INVALID_STATE, TAG, "peer link is not running");
     ESP_RETURN_ON_FALSE(type >= MOSAICO_PEER_MSG_HELLO &&
@@ -427,6 +473,9 @@ esp_err_t mosaico_peer_link_send_broadcast_to(
                         relative_rotation <= 270 &&
                         relative_rotation % 90 == 0,
                         ESP_ERR_INVALID_ARG, TAG, "invalid broadcast arguments");
+    if (copies == 0) {
+        copies = target_id == 0 ? s_link.default_copies : 1;
+    }
     xSemaphoreTake(s_link.send_lock, portMAX_DELAY);
     peer_wire_message_t wire = {
         .magic = MOSAICO_PEER_MAGIC,
@@ -459,16 +508,47 @@ esp_err_t mosaico_peer_link_send_broadcast_to(
         }
         destination_mac = target_mac;
     }
-    ret = esp_now_send(destination_mac, (const uint8_t *)&wire, sizeof(wire));
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "send peer frame failed: type=%u target=%012llx sequence=%lu error=%s",
-                 type, (unsigned long long)target_id,
-                 (unsigned long)wire.sequence, esp_err_to_name(ret));
-    } else {
-        ESP_LOGD(TAG, "peer frame queued: type=%u target=%012llx sequence=%lu",
-                 type, (unsigned long long)target_id,
-                 (unsigned long)wire.sequence);
+    for (uint8_t c = 0; c < copies; ++c) {
+        (void)xSemaphoreTake(s_link.tx_done, 0);
+        ret = esp_now_send(destination_mac, (const uint8_t *)&wire, sizeof(wire));
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "send peer frame failed: type=%u target=%012llx sequence=%lu error=%s",
+                     type, (unsigned long long)target_id,
+                     (unsigned long)wire.sequence, esp_err_to_name(ret));
+            break;
+        }
+        if (c + 1U < copies) {
+            (void)xSemaphoreTake(s_link.tx_done, pdMS_TO_TICKS(15));
+        }
     }
     xSemaphoreGive(s_link.send_lock);
     return ret;
+}
+
+esp_err_t mosaico_peer_link_send_broadcast_to(
+    mosaico_peer_message_type_t type,
+    uint64_t target_id,
+    uint32_t session_id,
+    mosaico_edge_t local_edge,
+    mosaico_edge_t peer_edge,
+    uint16_t relative_rotation,
+    const void *payload,
+    size_t payload_len)
+{
+    return send_frame(type, target_id, session_id, local_edge, peer_edge,
+                      relative_rotation, payload, payload_len, 0);
+}
+
+esp_err_t mosaico_peer_link_send_broadcast_copies(
+    mosaico_peer_message_type_t type,
+    uint32_t session_id,
+    mosaico_edge_t local_edge,
+    mosaico_edge_t peer_edge,
+    uint16_t relative_rotation,
+    const void *payload,
+    size_t payload_len,
+    uint8_t copies)
+{
+    return send_frame(type, 0, session_id, local_edge, peer_edge,
+                      relative_rotation, payload, payload_len, copies ? copies : 1);
 }

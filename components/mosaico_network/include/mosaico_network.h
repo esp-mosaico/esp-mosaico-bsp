@@ -96,6 +96,8 @@ typedef struct {
     uint32_t network_id;
     bool manage_wifi;
     uint8_t channel;
+    char country[3];
+    uint8_t copies;
     uint8_t receive_queue_depth;
     uint16_t worker_stack_size;
     uint16_t task_stack_size;
@@ -114,6 +116,8 @@ typedef struct {
     .network_id = MOSAICO_PEER_DEFAULT_NETWORK_ID, \
     .manage_wifi = true, \
     .channel = 1, \
+    .country = "", \
+    .copies = 1, \
     .receive_queue_depth = 32, \
     .worker_stack_size = 4096, \
     .task_stack_size = MOSAICO_NETWORK_DEFAULT_TASK_STACK_SIZE, \
@@ -142,6 +146,31 @@ esp_err_t mosaico_network_set_contact(
     mosaico_edge_t local_edge,
     bool present,
     uint32_t timestamp_ms);
+
+/** Enable application-decided neighbor pairing (disables blind claims). */
+esp_err_t mosaico_network_set_app_decides(
+    mosaico_network_handle_t handle,
+    bool enabled);
+
+/** Pair @p local_edge only with @p peer_id on @p peer_edge in app-decides mode. */
+esp_err_t mosaico_network_expect_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge,
+    uint64_t peer_id,
+    mosaico_edge_t peer_edge);
+
+/** Drop an expected neighbor on @p local_edge and release any live session. */
+esp_err_t mosaico_network_forget_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge);
+
+/** Broadcast one raw peer link payload (e.g. MOSAICO_PEER_MSG_GAME_EVENT). */
+esp_err_t mosaico_network_send_raw(
+    mosaico_network_handle_t handle,
+    mosaico_peer_message_type_t type,
+    const void *payload,
+    size_t payload_len,
+    uint8_t copies);
 
 /** Queue a reliable routed unicast. Completion is reported as an event. */
 esp_err_t mosaico_network_send(

@@ -588,3 +588,23 @@ TEST_CASE("mesh recycles stale unreachable node slots", "[mosaico_mesh]")
     };
     TEST_ESP_OK(mosaico_mesh_receive(&mesh, &new_wire, 6001, NULL, NULL));
 }
+
+TEST_CASE("mesh exports active links and refreshes recent detach", "[mosaico_mesh]")
+{
+    mosaico_mesh_t a = {0}, b = {0};
+    mosaico_mesh_wire_link_t wa = {0}, wb = {0}, exported[8] = {0};
+    TEST_ESP_OK(mosaico_mesh_init_with_boot_id(&a, 1, 0x10));
+    TEST_ESP_OK(mosaico_mesh_init_with_boot_id(&b, 2, 0x20));
+    TEST_ESP_OK(mosaico_mesh_attach(&a, MOSAICO_EDGE_RIGHT, 2, MOSAICO_EDGE_LEFT, 100, &wa));
+    TEST_ESP_OK(mosaico_mesh_attach(&b, MOSAICO_EDGE_LEFT, 1, MOSAICO_EDGE_RIGHT, 100, &wb));
+    TEST_ESP_OK(mosaico_mesh_receive(&a, &wb, 100, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT32(2, mosaico_mesh_export_active(&a, exported, 8));
+
+    mosaico_mesh_wire_link_t det = {0}, ref = {0};
+    TEST_ESP_OK(mosaico_mesh_detach(&a, MOSAICO_EDGE_RIGHT, 2, 200, &det));
+    TEST_ASSERT_EQUAL(0, det.flags & MOSAICO_MESH_LINK_ACTIVE);
+    TEST_ESP_OK(mosaico_mesh_refresh(&a, MOSAICO_EDGE_RIGHT, 300, &ref));
+    TEST_ASSERT_EQUAL(0, ref.flags & MOSAICO_MESH_LINK_ACTIVE);
+    TEST_ASSERT_GREATER_THAN_UINT32(det.sequence, ref.sequence);
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, mosaico_mesh_refresh(&a, MOSAICO_EDGE_RIGHT, 200 + MOSAICO_MESH_RECORD_STALE_MS, &ref));
+}
