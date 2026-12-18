@@ -126,8 +126,12 @@ static esp_err_t dhara_init(spi_nand_flash_device_t *handle, void *bdl_handle)
     }
 #endif
 
+    /* Do not latch stale ECC refresh requests from historical resume scans. */
+    dhara_priv_data->refreshing = true;
     dhara_error_t ignored;
     dhara_map_resume(&dhara_priv_data->dhara_map, &ignored);
+    dhara_priv_data->refreshing = false;
+    dhara_priv_data->refresh_pending = false;
 
 #if CONFIG_DHARA_MAP_L2P_CACHE
     const uint32_t total_pages = (uint32_t)handle->chip.num_blocks << handle->chip.log2_ppb;
@@ -161,6 +165,7 @@ static esp_err_t dhara_read(spi_nand_flash_device_t *handle, uint8_t *buffer, dh
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = (spi_nand_flash_dhara_priv_data_t *)handle->ops_priv_data;
     dhara_error_t err;
+    dhara_priv_data->refresh_pending = false;
     /* spi_nand_read() handles DMA alignment/bouncing directly into caller buffer. */
     if (dhara_map_read(&dhara_priv_data->dhara_map, sector_id, buffer, &err)) {
         dhara_priv_data->refresh_pending = false;
@@ -178,6 +183,7 @@ static esp_err_t dhara_write(spi_nand_flash_device_t *handle, const uint8_t *buf
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = (spi_nand_flash_dhara_priv_data_t *)handle->ops_priv_data;
     dhara_error_t err;
+    dhara_priv_data->refresh_pending = false;
     if (dhara_map_write(&dhara_priv_data->dhara_map, sector_id, buffer, &err)) {
         dhara_priv_data->refresh_pending = false;
         return ESP_ERR_FLASH_BASE + err;

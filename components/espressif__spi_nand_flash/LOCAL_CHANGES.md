@@ -10,7 +10,7 @@ This is a modified local copy; the manifest version denotes the upstream baselin
 - Add 2-bit-per-block RAM bad-block table (BBT) to avoid repeated spare-area OOB reads on `is_bad` queries; update entries on `mark_bad` and free on deinit.
 - Use full-page program-load opcodes (`0x02` / `0x32` reset cache) in `nand_prog()` to eliminate redundant pre-reads; reuse `read_buffer` in `nand_copy()` RAM path when `VERIFY_WRITE` is disabled.
 - Attach Dhara PSRAM caches (4-way checkpoint metapage cache and compact 2B/4B L2P table) and remove redundant bounce copy in `dhara_read()`.
-- Replace single-sector read-refresh rewrite in `nand.c` with block-level ECC refresh (`dhara_map_refresh_block`) covering both data and checkpoint pages, skipped on read-only handles and unmapped `0xFF` reads.
+- Replace single-sector read-refresh rewrite in `nand.c` with block-level ECC refresh (`dhara_map_refresh_block`) covering both data and checkpoint pages, skipped on read-only handles and unmapped `0xFF` reads; suppress stale refresh requests during `dhara_map_resume()` and set 8-bit ECC GigaDevice refresh threshold to 5 bits.
 - Verify ECC status, all 4 OOB marker bytes, and all main-area words are erased in `nand_is_free()` so early power-loss torn pages with `0xFF` OOB markers are never reprogrammed.
 - Omit upstream `test_app` and `host_test` trees.
 
@@ -26,6 +26,7 @@ Original SHA-256 (1.5.1 upstream):
 - `src/spi_nand_oper.c`: `6b51a203d0f7034971bada8e143b520d717c61bba9a64aae6fb5b534925cb9fe`
 - `src/dhara_glue.c`: `de56b8fb0c675977493337202ae9cc6a8c6544536b1b8f051848fb4aa7f7549d`
 - `src/nand_wl_blockdev.c`: `f640110679df68c9ae85b86b91bae3674334bd9035603a69db27a83dde932cd4`
+- `src/devices/nand_gigadevice.c`: `e65aac4c21bb16e5b7da333b7cf5cdfb0569cf360116c4b159ce2420c1bbe2b4`
 
 Local additions:
 

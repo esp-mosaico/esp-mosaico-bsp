@@ -143,5 +143,10 @@ esp_err_t spi_nand_gigadevice_init(spi_nand_flash_device_t *dev)
         return ESP_ERR_INVALID_RESPONSE;
     }
 
+    /* 8-bit ECC GD chips report 1-4 corrected bits as one bucket (ceiling 4); refresh from 5 bits. */
+    if (dev->ecc_decoder == &s_gd_ecc_decoder_max8) {
+        dev->chip.ecc_data.ecc_data_refresh_threshold = 5;
+    }
+
     return ESP_OK;
 }
