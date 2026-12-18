@@ -56,7 +56,6 @@ STRATEGIES = (
     "mid_wal",
     "mid_dtree",
     "mid_churn",
-    "reclaim",
     "mount_cut",
 )
 
@@ -116,7 +115,6 @@ class PowerLossRunner:
             "total_commits": 0,
             "workload_begins": 0,
             "workload_commits": 0,
-            "total_reclaims": 0,
             "total_concurrent_reads": 0,
             "total_meta_ops": 0,
             "total_bg_writes": 0,
@@ -457,9 +455,6 @@ class PowerLossRunner:
             if not self.in_init:
                 self.oracle["workload_commits"] += 1
             self.save_oracle()
-        elif tag == "PLR_PHASE" and kv.get("phase") == "RECLAIM_DONE":
-            self.oracle["total_reclaims"] += 1
-            self.save_oracle()
 
     def run_init(self) -> None:
         self.log_host("Running [plr_init] to format and initialize extreme test dataset (16 MiB ballast + files)")
@@ -784,7 +779,7 @@ class PowerLossRunner:
         snap = self.collect_verify_snapshot(timeout_s=150.0)
         res = self.validate_snapshot(snap, update_oracle=False)
 
-        reclaim_info = None
+        storage_info = None
         health_info = None
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
@@ -794,13 +789,13 @@ class PowerLossRunner:
             parsed = parse_plr_line(line)
             if parsed:
                 tag, kv = parsed
-                if tag == "PLR_RECLAIM_VERIFY_OK":
-                    reclaim_info = {k: parse_int(v) for k, v in kv.items()}
+                if tag == "PLR_STORAGE_VERIFY_OK":
+                    storage_info = {k: parse_int(v) for k, v in kv.items()}
                 elif tag == "PLR_HEALTH":
                     health_info = {k: parse_int(v) for k, v in kv.items()}
             if "Tests 0 Failures 0 Ignored" in line:
-                if not reclaim_info or not health_info:
-                    raise RuntimeError("Unity finished [plr_verify] without reclaim/health lines")
+                if not storage_info or not health_info:
+                    raise RuntimeError("Unity finished [plr_verify] without storage/health lines")
                 if self.oracle["baseline_bad_blocks"] is None:
                     self.oracle["baseline_bad_blocks"] = health_info["bad_blocks"]
                     self.save_oracle()
@@ -808,9 +803,8 @@ class PowerLossRunner:
                     "label": label,
                     "bad_blocks": health_info["bad_blocks"],
                     "uncorrectable_pages": health_info["uncorrectable_pages"],
-                    "reclaim_ms": reclaim_info["reclaim_ms"],
-                    "total": reclaim_info["total"],
-                    "used": reclaim_info["used"],
+                    "total": storage_info["total"],
+                    "used": storage_info["used"],
                     "kept_old": res["kept_old"],
                     "committed_new": res["committed_new"],
                 }
@@ -818,7 +812,7 @@ class PowerLossRunner:
                 self.log_host(
                     f"Health ({label}): bad_blocks={row['bad_blocks']} "
                     f"uncorrectable_pages={row['uncorrectable_pages']} "
-                    f"reclaim_ms={row['reclaim_ms']} used={row['used']}/{row['total']}"
+                    f"used={row['used']}/{row['total']}"
                 )
                 return row
             if "FAIL" in line and ("Tests" in line or "TEST(" in line):
@@ -981,9 +975,7 @@ class PowerLossRunner:
                     cycle_stalls = s
             elif tag == "PLR_PHASE":
                 phase = kv.get("phase", "")
-                if strategy == "reclaim" and phase == "RECLAIM_START" and cut_deadline is None:
-                    cut_deadline = time.monotonic() + self.rng.uniform(0.050, 8.000)
-                elif strategy == "mid_churn" and phase == "CHURN_START" and cut_deadline is None:
+                if strategy == "mid_churn" and phase == "CHURN_START" and cut_deadline is None:
                     cut_deadline = time.monotonic() + self.rng.uniform(0.010, 0.400)
                 elif strategy == "mid_dtree" and phase == "DTREE_START" and cut_deadline is None:
                     cut_deadline = time.monotonic() + self.rng.uniform(0.005, 0.200)
@@ -1020,9 +1012,8 @@ class PowerLossRunner:
             ("mid_atom", 0.14),
             ("mid_ballast", 0.14),
             ("mid_wal", 0.14),
-            ("mid_dtree", 0.12),
-            ("mid_churn", 0.08),
-            ("reclaim", 0.12),
+            ("mid_dtree", 0.18),
+            ("mid_churn", 0.14),
             ("mount_cut", 0.10),
         ]
         sched: List[str] = []
@@ -1063,7 +1054,6 @@ class PowerLossRunner:
             "total_commits": self.oracle["total_commits"],
             "workload_begins": self.oracle["workload_begins"],
             "workload_commits": self.oracle["workload_commits"],
-            "total_reclaims": self.oracle["total_reclaims"],
             "total_concurrent_reads": self.oracle["total_concurrent_reads"],
             "total_meta_ops": self.oracle["total_meta_ops"],
             "total_bg_writes": self.oracle["total_bg_writes"],
@@ -1112,7 +1102,7 @@ class PowerLossRunner:
                 self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (next_cut=mount_cut) ===")
                 self.inject_mount_cut()
                 did_mount_cut = True
-                active_strategy = self.rng.choice(["mid_atom", "mid_ballast", "mid_wal", "mid_dtree", "reclaim"])
+                active_strategy = self.rng.choice(["mid_atom", "mid_ballast", "mid_wal", "mid_dtree", "mid_churn"])
                 self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (post_mount_cut={active_strategy}) ===")
             else:
                 self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (next_cut={strategy}) ===")
@@ -1170,7 +1160,6 @@ class PowerLossRunner:
                     "churn_orphans": vstat["churn_orphans"],
                     "dtree_orphans": vstat["dtree_orphans"],
                     "bgw_orphans": vstat["bgw_orphans"],
-                    "reclaim_ms": health["reclaim_ms"] if health else "",
                     "used": health["used"] if health else go_info["used"],
                     "total": health["total"] if health else go_info["total"],
                     "bad_blocks": health["bad_blocks"] if health else "",
@@ -1231,7 +1220,6 @@ class PowerLossRunner:
                 "churn_orphans": vstat["churn_orphans"],
                 "dtree_orphans": vstat["dtree_orphans"],
                 "bgw_orphans": vstat["bgw_orphans"],
-                "reclaim_ms": health["reclaim_ms"],
                 "used": health["used"],
                 "total": health["total"],
                 "bad_blocks": health["bad_blocks"],
@@ -1244,7 +1232,7 @@ class PowerLossRunner:
                 f"wal_torn={row['wal_torn']} tmp={row['tmp_orphans']} churn={row['churn_orphans']} "
                 f"dtree={row['dtree_orphans']} bgw={row['bgw_orphans']} reads={row['concurrent_reads']} "
                 f"meta={row['meta_ops']} bg_w={row['bg_writes']} stalls={row['stalls']} "
-                f"reclaim={row['reclaim_ms']}ms used={row['used']}/{row['total']}"
+                f"used={row['used']}/{row['total']}"
             )
 
         self.write_reports("PASS")

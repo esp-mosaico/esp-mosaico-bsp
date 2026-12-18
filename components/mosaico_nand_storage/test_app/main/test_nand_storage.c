@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -92,12 +93,28 @@ TEST_CASE("P1 filesystem format mount unmount and recovery", "[nand][storage][p1
     read_all(file, actual, sizeof(actual));
     TEST_ASSERT_EQUAL(0, fclose(file));
     TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, sizeof(expected));
-    TEST_ESP_OK(mosaico_nand_storage_reclaim());
     uint64_t total = 0, used = 0;
-    TEST_ESP_OK(mosaico_nand_storage_info(&total, &used, NULL, NULL));
+    TEST_ESP_OK(mosaico_nand_storage_info(&total, &used));
     printf("filesystem_total=%" PRIu64 " expected=%" PRIu64 " used=%" PRIu64 "\n", total, volume, used);
     TEST_ASSERT_TRUE(total == volume);
     TEST_ASSERT_TRUE(used <= total);
+
+    /* Verify O(1) CTZ block accounting across multi-block allocation and deletion. */
+    uint8_t *bulk = calloc(1, 32768U);
+    TEST_ASSERT_NOT_NULL(bulk);
+    nand_test_fill_random(bulk, 32768U, 0xCAFEBABEU);
+    file = fopen(TEST_PATH "/multi_block.bin", "wb");
+    TEST_ASSERT_NOT_NULL(file);
+    write_all(file, bulk, 32768U);
+    TEST_ASSERT_EQUAL(0, fclose(file));
+    free(bulk);
+    uint64_t used_with_file = 0;
+    TEST_ESP_OK(mosaico_nand_storage_info(&total, &used_with_file));
+    TEST_ASSERT_TRUE(used_with_file >= used + 32768U);
+    TEST_ASSERT_EQUAL(0, unlink(TEST_PATH "/multi_block.bin"));
+    uint64_t used_after_del = 0;
+    TEST_ESP_OK(mosaico_nand_storage_info(&total, &used_after_del));
+    TEST_ASSERT_TRUE(used_after_del == used);
 }
 
 TEST_CASE("P0 non-aligned filesystem writes", "[nand][storage][p0][auto][destructive]")
@@ -223,4 +240,371 @@ TEST_CASE("P1 mount cycles memory and deadlock", "[nand][storage][p1][manual][de
     size_t after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     printf("heap_before=%zu heap_after=%zu delta=%zd\n", before, after, (ssize_t)after - (ssize_t)before);
     TEST_ASSERT_TRUE(after + 1024 >= before);
+}
+
+typedef struct {
+    uint32_t dirs;
+    uint32_t files;
+    uint32_t large_files;
+    uint64_t total_file_bytes;
+    uint64_t max_size;
+    char max_path[256];
+} tree_stats_t;
+
+static void scan_volume_tree(const char *root, tree_stats_t *stats)
+{
+    enum { QUEUE_CAP = 128 };
+    memset(stats, 0, sizeof(*stats));
+    char **queue = calloc(QUEUE_CAP, sizeof(char *));
+    char *entry_path = malloc(512);
+    TEST_ASSERT_NOT_NULL(queue);
+    TEST_ASSERT_NOT_NULL(entry_path);
+
+    size_t head = 0, tail = 0;
+    queue[tail++] = strdup(root);
+    TEST_ASSERT_NOT_NULL(queue[0]);
+
+    while (head < tail) {
+        char *dir_path = queue[head++];
+        DIR *dir = opendir(dir_path);
+        if (dir) {
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL) {
+                if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+                int n = snprintf(entry_path, 512, "%s/%s", dir_path, ent->d_name);
+                if (n <= 0 || n >= 512) continue;
+                struct stat st;
+                if (stat(entry_path, &st) != 0) continue;
+                if (S_ISDIR(st.st_mode)) {
+                    ++stats->dirs;
+                    if (tail < QUEUE_CAP) {
+                        queue[tail] = strdup(entry_path);
+                        if (queue[tail]) ++tail;
+                    }
+                } else if (S_ISREG(st.st_mode)) {
+                    ++stats->files;
+                    uint64_t sz = (uint64_t)st.st_size;
+                    stats->total_file_bytes += sz;
+                    if (sz >= 1024ULL * 1024ULL) ++stats->large_files;
+                    if (sz > stats->max_size) {
+                        stats->max_size = sz;
+                        snprintf(stats->max_path, sizeof(stats->max_path), "%s", entry_path);
+                    }
+                }
+            }
+            closedir(dir);
+        }
+        free(dir_path);
+    }
+    free(entry_path);
+    free(queue);
+}
+
+static void print_perf_stats(const char *tag, uint32_t clock_mhz, int64_t elapsed_us, const nand_perf_stats_t *st)
+{
+    double avg_meta = st->map_read_calls ? (double)st->read_meta_calls / st->map_read_calls : 0.0;
+    printf("diag_perf tag=%s clk=%" PRIu32 "M elapsed_ms=%.1f map_read=%" PRIu64 " unique=%" PRIu64
+           " map_read_ms=%.1f meta_calls=%" PRIu64 " meta_ms=%.1f avg_meta=%.2f same_cp=%" PRIu64
+           " lru16=%" PRIu64 " nand_meta=%" PRIu64 " nand_meta_ms=%.1f nand_data=%" PRIu64
+           " nand_data_ms=%.1f\n",
+           tag, clock_mhz, (double)elapsed_us / 1000.0,
+           st->map_read_calls, st->unique_sectors, (double)st->map_read_us / 1000.0,
+           st->read_meta_calls, (double)st->read_meta_us / 1000.0, avg_meta,
+           st->read_meta_same_cp_hits, st->read_meta_lru16_hits,
+           st->nand_read_meta_calls, (double)st->nand_read_meta_us / 1000.0,
+           st->nand_read_data_calls, (double)st->nand_read_data_us / 1000.0);
+}
+
+TEST_CASE("P1 mounted volume read-only traversal and amplification profile", "[nand][storage][diag]")
+{
+    static const uint32_t clocks_mhz[] = {40, 80};
+    uint8_t *buf = heap_caps_aligned_alloc(64, TEST_CHUNK, MALLOC_CAP_8BIT);
+    TEST_ASSERT_NOT_NULL(buf);
+
+    for (size_t c = 0; c < sizeof(clocks_mhz) / sizeof(clocks_mhz[0]); ++c) {
+        mosaico_nand_storage_config_t cfg = MOSAICO_NAND_STORAGE_DEFAULT_CONFIG();
+        cfg.flash.clock_speed_hz = (int)(clocks_mhz[c] * 1000000U);
+        cfg.read_cache_bytes = 128U * 1024U;
+
+        int64_t t0 = esp_timer_get_time();
+        TEST_ESP_OK(mosaico_nand_storage_mount(&cfg));
+        int64_t mount_us = esp_timer_get_time() - t0;
+
+        nand_perf_stats_t st = {0};
+        nand_perf_probe_reset();
+        nand_perf_probe_enable(true);
+        t0 = esp_timer_get_time();
+        uint64_t total = 0, used = 0;
+        TEST_ESP_OK(mosaico_nand_storage_info(&total, &used));
+        int64_t info_us = esp_timer_get_time() - t0;
+        nand_perf_probe_enable(false);
+        nand_perf_probe_get(&st);
+
+        printf("diag_mount clk=%" PRIu32 "M mount_ms=%.1f total=%" PRIu64 " used=%" PRIu64
+               " used_blocks=%" PRIu64 "\n",
+               clocks_mhz[c], (double)mount_us / 1000.0, total, used, used / TEST_CHUNK);
+        print_perf_stats("info", clocks_mhz[c], info_us, &st);
+
+        if (c == 0) {
+            tree_stats_t *tree = malloc(sizeof(*tree));
+            TEST_ASSERT_NOT_NULL(tree);
+            scan_volume_tree(TEST_PATH, tree);
+            printf("diag_tree dirs=%" PRIu32 " files=%" PRIu32 " large_1m=%" PRIu32
+                   " total_file_bytes=%" PRIu64 " max_size=%" PRIu64 " max_path=%s\n",
+                   tree->dirs, tree->files, tree->large_files, tree->total_file_bytes,
+                   tree->max_size, tree->max_path);
+
+            if (tree->max_size >= 512ULL * 1024ULL) {
+                FILE *f = fopen(tree->max_path, "rb");
+                TEST_ASSERT_NOT_NULL(f);
+                size_t seq_bytes = tree->max_size < 1024ULL * 1024ULL ? (size_t)(tree->max_size & ~(size_t)(TEST_CHUNK - 1U)) : 1024U * 1024U;
+                size_t seq_chunks = seq_bytes / TEST_CHUNK;
+
+                nand_perf_probe_reset();
+                nand_perf_probe_enable(true);
+                t0 = esp_timer_get_time();
+                for (size_t i = 0; i < seq_chunks; ++i) read_all(f, buf, TEST_CHUNK);
+                int64_t seq_us = esp_timer_get_time() - t0;
+                nand_perf_probe_enable(false);
+                nand_perf_probe_get(&st);
+                printf("diag_seq_read clk=%" PRIu32 "M bytes=%zu kib_s=%.1f\n",
+                       clocks_mhz[c], seq_bytes, (double)seq_bytes * 1000000.0 / seq_us / 1024.0);
+                print_perf_stats("seq_read", clocks_mhz[c], seq_us, &st);
+                printf("diag_seq_sectors:");
+                for (uint32_t i = 0; i < st.sample_count; ++i) printf(" %" PRIu32, st.sample_sectors[i]);
+                printf("\n");
+
+                size_t file_chunks = (size_t)(tree->max_size / TEST_CHUNK);
+                const size_t rand_ops = 256U;
+                int64_t rand_max_us = 0;
+                nand_perf_probe_reset();
+                nand_perf_probe_enable(true);
+                t0 = esp_timer_get_time();
+                for (size_t i = 0; i < rand_ops; ++i) {
+                    uint32_t idx = (uint32_t)((i * 2654435761U) % file_chunks);
+                    TEST_ASSERT_EQUAL(0, fseek(f, (long)(idx * TEST_CHUNK), SEEK_SET));
+                    int64_t r0 = esp_timer_get_time();
+                    read_all(f, buf, TEST_CHUNK);
+                    int64_t dt = esp_timer_get_time() - r0;
+                    if (dt > rand_max_us) rand_max_us = dt;
+                }
+                int64_t rand_us = esp_timer_get_time() - t0;
+                nand_perf_probe_enable(false);
+                nand_perf_probe_get(&st);
+                printf("diag_rand_read clk=%" PRIu32 "M ops=%zu kib_s=%.1f max_us=%" PRId64 "\n",
+                       clocks_mhz[c], rand_ops, (double)(rand_ops * TEST_CHUNK) * 1000000.0 / rand_us / 1024.0, rand_max_us);
+                print_perf_stats("rand_read", clocks_mhz[c], rand_us, &st);
+                TEST_ASSERT_EQUAL(0, fclose(f));
+            }
+            free(tree);
+        } else {
+            tree_stats_t *tree = malloc(sizeof(*tree));
+            TEST_ASSERT_NOT_NULL(tree);
+            scan_volume_tree(TEST_PATH, tree);
+            if (tree->max_size >= 512ULL * 1024ULL) {
+                FILE *f = fopen(tree->max_path, "rb");
+                TEST_ASSERT_NOT_NULL(f);
+                size_t file_chunks = (size_t)(tree->max_size / TEST_CHUNK);
+                const size_t rand_ops = 256U;
+                int64_t rand_max_us = 0;
+                nand_perf_probe_reset();
+                nand_perf_probe_enable(true);
+                t0 = esp_timer_get_time();
+                for (size_t i = 0; i < rand_ops; ++i) {
+                    uint32_t idx = (uint32_t)((i * 2654435761U) % file_chunks);
+                    TEST_ASSERT_EQUAL(0, fseek(f, (long)(idx * TEST_CHUNK), SEEK_SET));
+                    int64_t r0 = esp_timer_get_time();
+                    read_all(f, buf, TEST_CHUNK);
+                    int64_t dt = esp_timer_get_time() - r0;
+                    if (dt > rand_max_us) rand_max_us = dt;
+                }
+                int64_t rand_us = esp_timer_get_time() - t0;
+                nand_perf_probe_enable(false);
+                nand_perf_probe_get(&st);
+                printf("diag_rand_read clk=%" PRIu32 "M ops=%zu kib_s=%.1f max_us=%" PRId64 "\n",
+                       clocks_mhz[c], rand_ops, (double)(rand_ops * TEST_CHUNK) * 1000000.0 / rand_us / 1024.0, rand_max_us);
+                print_perf_stats("rand_read", clocks_mhz[c], rand_us, &st);
+                TEST_ASSERT_EQUAL(0, fclose(f));
+            }
+            free(tree);
+        }
+
+        TEST_ESP_OK(mosaico_nand_storage_unmount());
+    }
+
+    free(buf);
+}
+
+TEST_CASE("P1 large volume traversal first-write and throughput benchmark", "[nand][storage][perf][destructive]")
+{
+    mosaico_nand_storage_config_t cfg = MOSAICO_NAND_STORAGE_DEFAULT_CONFIG();
+    cfg.flash.clock_speed_hz = 80000000;
+    printf("perf_50m_cfg clock_hz=%d read_cache_bytes=%zu\n", cfg.flash.clock_speed_hz, cfg.read_cache_bytes);
+
+    TEST_ESP_OK(mosaico_nand_storage_format(&cfg));
+    TEST_ASSERT_EQUAL(0, mkdir(TEST_PATH "/music", 0755));
+    TEST_ASSERT_EQUAL(0, mkdir(TEST_PATH "/files", 0755));
+
+    const size_t io_size = 32U * 1024U;
+    uint8_t *io_buf = heap_caps_malloc(io_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    TEST_ASSERT_NOT_NULL(io_buf);
+    nand_test_fill_random(io_buf, io_size, 0x504D4231U);
+
+    int64_t fill_t0 = esp_timer_get_time();
+    uint64_t filled_bytes = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        char path[64];
+        snprintf(path, sizeof(path), TEST_PATH "/music/track_%u.bin", i);
+        FILE *f = fopen(path, "wb");
+        TEST_ASSERT_NOT_NULL(f);
+        const size_t track_bytes = 4608U * 1024U; /* 4.5 MiB */
+        for (size_t off = 0; off < track_bytes; off += io_size) {
+            write_all(f, io_buf, io_size);
+        }
+        TEST_ASSERT_EQUAL(0, fclose(f));
+        filled_bytes += track_bytes;
+    }
+    for (unsigned i = 0; i < 140; ++i) {
+        char path[64];
+        snprintf(path, sizeof(path), TEST_PATH "/files/f_%03u.bin", i);
+        FILE *f = fopen(path, "wb");
+        TEST_ASSERT_NOT_NULL(f);
+        const size_t file_bytes = 100U * 1024U;
+        size_t rem = file_bytes;
+        while (rem) {
+            size_t chunk = rem > io_size ? io_size : rem;
+            write_all(f, io_buf, chunk);
+            rem -= chunk;
+        }
+        TEST_ASSERT_EQUAL(0, fclose(f));
+        filled_bytes += file_bytes;
+    }
+    int64_t fill_us = esp_timer_get_time() - fill_t0;
+    printf("perf_50m_fill bytes=%" PRIu64 " elapsed_ms=%.1f fill_kib_s=%.1f\n",
+           filled_bytes, (double)fill_us / 1000.0, (double)filled_bytes * 1000000.0 / fill_us / 1024.0);
+    TEST_ESP_OK(mosaico_nand_storage_unmount());
+
+    /* Cold boot A: mount then immediate first mkdir (EC-96564 first allocation latency). */
+    int64_t t0 = esp_timer_get_time();
+    TEST_ESP_OK(mosaico_nand_storage_mount(&cfg));
+    int64_t mount1_us = esp_timer_get_time() - t0;
+
+    nand_perf_stats_t st = {0};
+    nand_perf_probe_reset();
+    nand_perf_probe_enable(true);
+    t0 = esp_timer_get_time();
+    TEST_ASSERT_EQUAL(0, mkdir(TEST_PATH "/first_dir", 0755));
+    int64_t first_mkdir_us = esp_timer_get_time() - t0;
+    nand_perf_probe_enable(false);
+    nand_perf_probe_get(&st);
+    printf("perf_50m_mount1 ms=%.1f\n", (double)mount1_us / 1000.0);
+    print_perf_stats("first_mkdir", 80, first_mkdir_us, &st);
+
+    nand_perf_probe_reset();
+    nand_perf_probe_enable(true);
+    t0 = esp_timer_get_time();
+    TEST_ASSERT_EQUAL(0, mkdir(TEST_PATH "/second_dir", 0755));
+    int64_t second_mkdir_us = esp_timer_get_time() - t0;
+    nand_perf_probe_enable(false);
+    nand_perf_probe_get(&st);
+    print_perf_stats("second_mkdir", 80, second_mkdir_us, &st);
+
+    TEST_ASSERT_EQUAL(0, rmdir(TEST_PATH "/first_dir"));
+    TEST_ASSERT_EQUAL(0, rmdir(TEST_PATH "/second_dir"));
+    TEST_ESP_OK(mosaico_nand_storage_unmount());
+
+    /* Cold boot B: mount then info(), sequential/random reads, sync write, delete and rewrite. */
+    t0 = esp_timer_get_time();
+    TEST_ESP_OK(mosaico_nand_storage_mount(&cfg));
+    int64_t mount2_us = esp_timer_get_time() - t0;
+
+    uint64_t total = 0, used = 0;
+    nand_perf_probe_reset();
+    nand_perf_probe_enable(true);
+    t0 = esp_timer_get_time();
+    TEST_ESP_OK(mosaico_nand_storage_info(&total, &used));
+    int64_t info_us = esp_timer_get_time() - t0;
+    nand_perf_probe_enable(false);
+    nand_perf_probe_get(&st);
+    printf("perf_50m_mount2 ms=%.1f total=%" PRIu64 " used=%" PRIu64 " used_blocks=%" PRIu64 "\n",
+           (double)mount2_us / 1000.0, total, used, used / TEST_CHUNK);
+    TEST_ASSERT_TRUE(used >= filled_bytes && used <= filled_bytes + 1024ULL * 1024ULL);
+    print_perf_stats("info_50m", 80, info_us, &st);
+
+    uint8_t *rw_buf = heap_caps_aligned_alloc(64, 4096U, MALLOC_CAP_8BIT);
+    TEST_ASSERT_NOT_NULL(rw_buf);
+    FILE *f = fopen(TEST_PATH "/music/track_0.bin", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+
+    nand_perf_probe_reset();
+    nand_perf_probe_enable(true);
+    t0 = esp_timer_get_time();
+    for (size_t i = 0; i < 512U; ++i) read_all(f, rw_buf, 4096U); /* 2 MiB */
+    int64_t seq_us = esp_timer_get_time() - t0;
+    nand_perf_probe_enable(false);
+    nand_perf_probe_get(&st);
+    printf("perf_50m_seq_read kib_s=%.1f\n", (double)(512U * 4096U) * 1000000.0 / seq_us / 1024.0);
+    print_perf_stats("seq_read_50m", 80, seq_us, &st);
+
+    const size_t track_chunks = (4608U * 1024U) / TEST_CHUNK;
+    int64_t rand_max_us = 0;
+    nand_perf_probe_reset();
+    nand_perf_probe_enable(true);
+    t0 = esp_timer_get_time();
+    for (size_t i = 0; i < 256U; ++i) {
+        uint32_t idx = (uint32_t)((i * 2654435761U) % track_chunks);
+        TEST_ASSERT_EQUAL(0, fseek(f, (long)(idx * TEST_CHUNK), SEEK_SET));
+        int64_t r0 = esp_timer_get_time();
+        read_all(f, rw_buf, TEST_CHUNK);
+        int64_t dt = esp_timer_get_time() - r0;
+        if (dt > rand_max_us) rand_max_us = dt;
+    }
+    int64_t rand_us = esp_timer_get_time() - t0;
+    nand_perf_probe_enable(false);
+    nand_perf_probe_get(&st);
+    printf("perf_50m_rand_read kib_s=%.1f max_us=%" PRId64 "\n",
+           (double)(256U * TEST_CHUNK) * 1000000.0 / rand_us / 1024.0, rand_max_us);
+    print_perf_stats("rand_read_50m", 80, rand_us, &st);
+    TEST_ASSERT_EQUAL(0, fclose(f));
+
+    f = fopen(TEST_PATH "/write_bench.bin", "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    int64_t wmax_us = 0;
+    t0 = esp_timer_get_time();
+    for (size_t i = 0; i < 64U; ++i) { /* 256 KiB */
+        int64_t w0 = esp_timer_get_time();
+        write_all(f, io_buf, 4096U);
+        int64_t dt = esp_timer_get_time() - w0;
+        if (dt > wmax_us) wmax_us = dt;
+    }
+    TEST_ASSERT_EQUAL(0, fflush(f));
+    TEST_ASSERT_EQUAL(0, fsync(fileno(f)));
+    TEST_ASSERT_EQUAL(0, fclose(f));
+    int64_t write_us = esp_timer_get_time() - t0;
+    printf("perf_50m_write_fsync bytes=262144 ms=%.1f kib_s=%.1f max_us=%" PRId64 "\n",
+           (double)write_us / 1000.0, 256.0 * 1000000.0 / write_us, wmax_us);
+
+    TEST_ASSERT_EQUAL(0, unlink(TEST_PATH "/write_bench.bin"));
+    TEST_ASSERT_EQUAL(0, unlink(TEST_PATH "/music/track_7.bin"));
+    uint64_t total_after_del = 0, used_after_del = 0;
+    TEST_ESP_OK(mosaico_nand_storage_info(&total_after_del, &used_after_del));
+    TEST_ASSERT_TRUE(used_after_del < used);
+
+    /* Rewriting a 4.5 MiB file after unlink must succeed without explicit reclaim. */
+    f = fopen(TEST_PATH "/music/track_7.bin", "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    t0 = esp_timer_get_time();
+    for (size_t off = 0; off < 4608U * 1024U; off += io_size) {
+        write_all(f, io_buf, io_size);
+    }
+    TEST_ASSERT_EQUAL(0, fflush(f));
+    TEST_ASSERT_EQUAL(0, fsync(fileno(f)));
+    TEST_ASSERT_EQUAL(0, fclose(f));
+    int64_t rewrite_us = esp_timer_get_time() - t0;
+    printf("perf_50m_rewrite_after_del bytes=%u ms=%.1f kib_s=%.1f\n",
+           4608U * 1024U, (double)rewrite_us / 1000.0, 4608.0 * 1000000.0 / rewrite_us);
+
+    TEST_ESP_OK(mosaico_nand_storage_unmount());
+    free(rw_buf);
+    free(io_buf);
 }

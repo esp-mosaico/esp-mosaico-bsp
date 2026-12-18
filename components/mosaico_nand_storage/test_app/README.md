@@ -41,7 +41,7 @@ At the Unity menu, enter `[auto]` to run the bounded automated suite. Tests tagg
 | Reliability | READY polling under task stalls | P1 | Manual `P1 READY polling under task stalls`; 20 preemptions of 90 ms during page reads must not time out |
 | Reliability | Filesystem writes under task stalls | P1 | Manual destructive `P1 filesystem writes under task stalls`; erases the whole NAND, injects 100 preemptions of 90 ms during LittleFS writes, then requires no write error, no uncorrectable page and a clean remount |
 | Integration | Concurrent access | P1 | Two VFS writer tasks with size/result verification |
-| Integration | Filesystem mount/recovery | P1 | Format, durable write, unmount/remount, readback and reclaim |
+| Integration | Filesystem mount/recovery | P1 | Format, durable write, unmount/remount, readback and usage |
 | Performance | Sequential/random throughput | P1 | Reports KiB/s for 1 MiB sequential writes and random reads |
 | Performance | Maximum latency | P1 | Reports maximum per-operation latency in microseconds |
 | Performance | Memory leak / deadlock | P1 | Ten mount/unmount cycles with heap delta and bounded waits |
