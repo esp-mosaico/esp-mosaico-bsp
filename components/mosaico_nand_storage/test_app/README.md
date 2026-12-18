@@ -7,10 +7,10 @@ This ESP-IDF test application validates the board SPI NAND, the patched NAND dri
 ## Build and run
 
 ```bash
-source /home/zhouli/esp/esp-idf-6.2/export.sh
+source <IDF_PATH>/export.sh
 idf.py --preview set-target esp32s31
 idf.py --preview build
-idf.py --preview -p /dev/usbf1 -b 1152000 flash monitor
+idf.py --preview -p <PORT> -b 460800 flash monitor
 ```
 
 At the Unity menu, enter `[auto]` to run the bounded automated suite. Tests tagged `[manual]` are excluded and must be selected explicitly by name or tag.
@@ -32,9 +32,11 @@ At the Unity menu, enter `[auto]` to run the bounded automated suite. Tests tagg
 | NAND | Factory bad blocks | P0 | Scans every factory bad-block marker without modifying it |
 | NAND | Program / Erase failure | P0 | Protects the array and verifies failure propagation |
 | FTL | Copy / program failure before or after Program Execute | P0 | `P0 copy failing before Program Execute keeps the block`, `P0 recovery resumes at its source page after a copy failure`, `P0 copy failing after Program Execute never reprograms the page`, `P0 program failing before Program Execute keeps the block`, `P0 checkpoint failing before Program Execute is retried in place`, `P0 checkpoint failing repeatedly before Program Execute retires the block`; linker-wrapped fault injection clears the Dhara map, records bad-block marks instead of writing them, and checks that no page is programmed twice |
+| FTL | ECC read-refresh | P0 | `P0 ECC refresh relocates live pages of weak data block`, `P0 ECC refresh relocates block on weak checkpoint metapage`, `P0 ECC refresh skips read-only device and survives refresh failure` (`[auto][destructive]`) |
 | NAND | Illegal repeated program | P1 | Manual QIO characterization. Zbit: repeating identical data is harmless; different data reports program success, stores `first AND second`, and leaves the page uncorrectable |
 | NAND | OOB / spare area | P1 | Programs and reads a controlled OOB range in an expendable block |
 | Reliability | Power-loss recovery | P0 | Two-phase manual prepare/verify; physically remove power at `POWER_CUT_READY` |
+| Reliability | Automated random power-loss | P0 | `power_loss_test.py` with `[plr_init]`/`[plr_run]`/`[plr_verify]` (multi-cycle hardware power cuts via `uhubctl`) |
 | Reliability | Long random read/write | P1 | 10,000 deterministic random update/readback operations |
 | Reliability | Endurance / bad-block growth | P1 | 1,000 erase/program/read cycles and before/after bad-block scans |
 | Reliability | Data retention | P1 | Two-phase manual prepare/verify around the required powered-off interval |
@@ -45,6 +47,7 @@ At the Unity menu, enter `[auto]` to run the bounded automated suite. Tests tagg
 | Performance | Sequential/random throughput | P1 | Reports KiB/s for 1 MiB sequential writes and random reads |
 | Performance | Maximum latency | P1 | Reports maximum per-operation latency in microseconds |
 | Performance | Memory leak / deadlock | P1 | Ten mount/unmount cycles with heap delta and bounded waits |
+| Performance | 50 MiB & raw benchmarks | P1 | `[diag]` (raw read timing/clock characterization and mounted read-only traversal profile) and `[perf]` (raw erase/program/copy and 50 MiB mount/first-write/throughput benchmarks) |
 | Hardware | SPI frequency / mode / DMA | P1 | Manual SIO/QIO at 20/40/80 MHz with DMA-capable buffers |
 
 ## Reliability procedure

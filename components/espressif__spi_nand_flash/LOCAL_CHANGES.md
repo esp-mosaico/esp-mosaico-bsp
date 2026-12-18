@@ -26,3 +26,7 @@ Original SHA-256 (1.5.1 upstream):
 - `src/spi_nand_oper.c`: `6b51a203d0f7034971bada8e143b520d717c61bba9a64aae6fb5b534925cb9fe`
 - `src/dhara_glue.c`: `de56b8fb0c675977493337202ae9cc6a8c6544536b1b8f051848fb4aa7f7549d`
 - `src/nand_wl_blockdev.c`: `f640110679df68c9ae85b86b91bae3674334bd9035603a69db27a83dde932cd4`
+
+Local additions:
+
+- `priv_include/spi_nand_transfer.h`: polled short-command SPI transfer helper.
