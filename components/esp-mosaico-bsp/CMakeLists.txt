@@ -9,6 +9,9 @@ set(BSP_SRCS
 
 if(CONFIG_BSP_DISPLAY_ENABLE)
     list(APPEND BSP_SRCS "onboard/display.c")
+    if(CONFIG_BSP_LCD_QSPI_PARLIO)
+        list(APPEND BSP_SRCS "onboard/co5300_parlio.c")
+    endif()
 endif()
 
 set(BSP_REQUIRES
@@ -30,6 +33,7 @@ idf_component_register(
     SRCS ${BSP_SRCS}
     INCLUDE_DIRS "include"
     REQUIRES ${BSP_REQUIRES}
+    PRIV_REQUIRES esp_driver_parlio
 )
 
 # Preserve integer samples and the overflow sentinel used by magnetic classifiers.
