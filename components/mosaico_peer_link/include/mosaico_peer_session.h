@@ -76,6 +76,7 @@ typedef struct {
     bool attached_notified;
     uint8_t release_tx_count;
     uint64_t peer_id;
+    uint32_t peer_boot_id;
     uint32_t session_id;
     uint32_t started_ms;
     uint32_t last_tx_ms;
@@ -83,11 +84,14 @@ typedef struct {
     mosaico_edge_t local_edge;
     mosaico_edge_t peer_edge;
     uint16_t relative_rotation;
+    uint64_t expected_peer_id;
+    mosaico_edge_t expected_peer_edge;
 } mosaico_peer_session_slot_t;
 
 typedef struct {
     uint64_t device_id;
     uint32_t session_counter;
+    bool app_decides;
     mosaico_peer_session_config_t config;
     mosaico_peer_session_event_cb_t event_cb;
     void *user_ctx;
@@ -102,6 +106,22 @@ esp_err_t mosaico_peer_session_init(
     void *user_ctx);
 
 void mosaico_peer_session_reset(mosaico_peer_session_manager_t *manager);
+
+void mosaico_peer_session_set_app_decides(
+    mosaico_peer_session_manager_t *manager,
+    bool enabled);
+
+esp_err_t mosaico_peer_session_expect_neighbor(
+    mosaico_peer_session_manager_t *manager,
+    mosaico_edge_t local_edge,
+    uint64_t peer_id,
+    mosaico_edge_t peer_edge,
+    uint32_t now_ms);
+
+esp_err_t mosaico_peer_session_forget_neighbor(
+    mosaico_peer_session_manager_t *manager,
+    mosaico_edge_t local_edge,
+    uint32_t now_ms);
 
 esp_err_t mosaico_peer_session_local_contact(
     mosaico_peer_session_manager_t *manager,

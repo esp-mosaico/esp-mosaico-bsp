@@ -80,6 +80,7 @@ struct mosaico_network {
     network_neighbor_t neighbors[MOSAICO_MESH_EDGE_COUNT];
     recent_message_t recent[MOSAICO_NETWORK_RECENT_COUNT];
     pending_message_t pending[MOSAICO_NETWORK_PENDING_COUNT];
+    mosaico_mesh_wire_link_t sync_links[MOSAICO_MESH_MAX_NODES * MOSAICO_MESH_EDGE_COUNT];
     size_t recent_next;
     uint32_t boot_id;
     uint32_t next_message_id;
@@ -538,6 +539,27 @@ static void session_event_callback(
     }
     if (ret == ESP_OK) {
         flood_mesh_link(handle, &wire, 0);
+        if (event->type == MOSAICO_PEER_SESSION_EVENT_ATTACHED) {
+            network_neighbor_t joined = {0};
+            size_t active_count = 0;
+            xSemaphoreTake(handle->lock, portMAX_DELAY);
+            if (handle->neighbors[index].active) {
+                joined = handle->neighbors[index];
+                active_count = mosaico_mesh_export_active(
+                    &handle->mesh, handle->sync_links,
+                    sizeof(handle->sync_links) / sizeof(handle->sync_links[0]));
+            }
+            xSemaphoreGive(handle->lock);
+            for (size_t i = 0; i < active_count; ++i) {
+                if (handle->sync_links[i].origin_id == wire.origin_id &&
+                    handle->sync_links[i].local_edge == wire.local_edge) {
+                    continue;
+                }
+                (void)send_to_neighbor(
+                    MOSAICO_PEER_MSG_TOPOLOGY_SYNC, &joined,
+                    &handle->sync_links[i], sizeof(handle->sync_links[i]));
+            }
+        }
     }
 
     mosaico_network_event_t network_event = {
@@ -691,14 +713,16 @@ esp_err_t mosaico_network_start(
         free(handle);
         return ESP_ERR_NO_MEM;
     }
-    const mosaico_peer_link_config_t link_config = {
+    mosaico_peer_link_config_t link_config = {
         .network_id = active.network_id,
         .manage_wifi = active.manage_wifi,
         .channel = active.channel,
+        .copies = active.copies ? active.copies : 1,
         .receive_queue_depth = active.receive_queue_depth,
         .worker_stack_size = active.worker_stack_size,
         .worker_priority = active.worker_priority,
     };
+    memcpy(link_config.country, active.country, sizeof(link_config.country));
     esp_err_t ret = mosaico_peer_link_init(
         &link_config, receive_peer_message, handle);
     if (ret != ESP_OK) {
@@ -793,6 +817,60 @@ esp_err_t mosaico_network_set_contact(
                  esp_err_to_name(ret));
     }
     return ret;
+}
+
+esp_err_t mosaico_network_set_app_decides(
+    mosaico_network_handle_t handle,
+    bool enabled)
+{
+    ESP_RETURN_ON_FALSE(handle && handle->running, ESP_ERR_INVALID_STATE, TAG,
+                        "network is not running");
+    xSemaphoreTake(handle->session_lock, portMAX_DELAY);
+    mosaico_peer_session_set_app_decides(&handle->sessions, enabled);
+    xSemaphoreGive(handle->session_lock);
+    return ESP_OK;
+}
+
+esp_err_t mosaico_network_expect_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge,
+    uint64_t peer_id,
+    mosaico_edge_t peer_edge)
+{
+    ESP_RETURN_ON_FALSE(handle && handle->running, ESP_ERR_INVALID_STATE, TAG,
+                        "network is not running");
+    xSemaphoreTake(handle->session_lock, portMAX_DELAY);
+    const esp_err_t ret = mosaico_peer_session_expect_neighbor(
+        &handle->sessions, local_edge, peer_id, peer_edge, network_now_ms());
+    xSemaphoreGive(handle->session_lock);
+    return ret;
+}
+
+esp_err_t mosaico_network_forget_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge)
+{
+    ESP_RETURN_ON_FALSE(handle && handle->running, ESP_ERR_INVALID_STATE, TAG,
+                        "network is not running");
+    xSemaphoreTake(handle->session_lock, portMAX_DELAY);
+    const esp_err_t ret = mosaico_peer_session_forget_neighbor(
+        &handle->sessions, local_edge, network_now_ms());
+    xSemaphoreGive(handle->session_lock);
+    return ret;
+}
+
+esp_err_t mosaico_network_send_raw(
+    mosaico_network_handle_t handle,
+    mosaico_peer_message_type_t type,
+    const void *payload,
+    size_t payload_len,
+    uint8_t copies)
+{
+    ESP_RETURN_ON_FALSE(handle && handle->running, ESP_ERR_INVALID_STATE, TAG,
+                        "network is not running");
+    return mosaico_peer_link_send_broadcast_copies(
+        type, 0, MOSAICO_EDGE_NONE, MOSAICO_EDGE_NONE, 0,
+        payload, payload_len, copies ? copies : 1);
 }
 
 static esp_err_t send_application_message(

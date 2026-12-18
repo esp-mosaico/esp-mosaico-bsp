@@ -122,6 +122,26 @@ static void clear_slot(mosaico_peer_session_slot_t *slot)
     memset(slot, 0, sizeof(*slot));
 }
 
+static void clear_slot_keep_expected(mosaico_peer_session_slot_t *slot)
+{
+    const bool local_present = slot->local_present;
+    const uint64_t expected_peer_id = slot->expected_peer_id;
+    const mosaico_edge_t expected_peer_edge = slot->expected_peer_edge;
+    const mosaico_edge_t local_edge = slot->local_edge;
+    memset(slot, 0, sizeof(*slot));
+    slot->local_present = local_present;
+    slot->expected_peer_id = expected_peer_id;
+    slot->expected_peer_edge = expected_peer_edge;
+    slot->local_edge = local_edge;
+}
+
+static bool slot_can_claim(
+    const mosaico_peer_session_manager_t *manager,
+    const mosaico_peer_session_slot_t *slot)
+{
+    return slot->local_present && (!manager->app_decides || slot->expected_peer_id != 0);
+}
+
 static void begin_claim(
     mosaico_peer_session_manager_t *manager,
     mosaico_peer_session_slot_t *slot,
@@ -130,16 +150,29 @@ static void begin_claim(
     uint32_t now_ms)
 {
     const bool local_present = slot->local_present;
+    const uint64_t expected_peer_id = slot->expected_peer_id;
+    const mosaico_edge_t expected_peer_edge = slot->expected_peer_edge;
     clear_slot(slot);
     slot->state = MOSAICO_PEER_SESSION_CLAIMING;
     slot->local_present = local_present;
+    slot->expected_peer_id = expected_peer_id;
+    slot->expected_peer_edge = expected_peer_edge;
     slot->session_id = next_session_id(manager, now_ms);
     slot->started_ms = now_ms;
     slot->local_edge = local_edge;
-    /* A broadcast claim cannot know which edge the receiving device detected. */
-    slot->peer_edge = MOSAICO_EDGE_NONE;
-    slot->relative_rotation = relative_rotation;
-    send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM, 0, now_ms);
+    if (manager->app_decides && expected_peer_id != 0) {
+        slot->peer_id = expected_peer_id;
+        slot->peer_edge = expected_peer_edge;
+        (void)mosaico_topology_resolve_display_rotation(
+            local_edge, expected_peer_edge, &slot->relative_rotation);
+        send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM,
+                     expected_peer_id, now_ms);
+    } else {
+        /* A broadcast claim cannot know which edge the receiving device detected. */
+        slot->peer_edge = MOSAICO_EDGE_NONE;
+        slot->relative_rotation = relative_rotation;
+        send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM, 0, now_ms);
+    }
 }
 
 static bool message_edges_are_valid(const mosaico_peer_message_t *message)
@@ -147,7 +180,7 @@ static bool message_edges_are_valid(const mosaico_peer_message_t *message)
     if (edge_index(message->local_edge) < 0) {
         return false;
     }
-    if (message->type == MOSAICO_PEER_MSG_CONTACT_CLAIM) {
+    if (message->type == MOSAICO_PEER_MSG_CONTACT_CLAIM && message->target_id == 0) {
         return message->peer_edge == MOSAICO_EDGE_NONE;
     }
     uint16_t expected_rotation = 0;
@@ -172,6 +205,21 @@ static mosaico_peer_session_slot_t *select_claim_slot(
     mosaico_peer_session_manager_t *manager,
     const mosaico_peer_message_t *message)
 {
+    if (manager->app_decides) {
+        const int idx = edge_index(message->peer_edge);
+        if (message->target_id != manager->device_id || idx < 0) {
+            return NULL;
+        }
+        mosaico_peer_session_slot_t *slot = &manager->slots[idx];
+        if (!slot->local_present ||
+            slot->state == MOSAICO_PEER_SESSION_RELEASING ||
+            slot->expected_peer_id != message->source_id ||
+            slot->expected_peer_edge != message->local_edge) {
+            return NULL;
+        }
+        return slot;
+    }
+
     mosaico_peer_session_slot_t *candidate = NULL;
     size_t candidate_count = 0;
 
@@ -196,6 +244,11 @@ static mosaico_peer_session_slot_t *select_claim_slot(
             return slot;
         }
         if (slot->state == MOSAICO_PEER_SESSION_COMMITTED) {
+            if (slot->peer_id == message->source_id &&
+                slot->peer_boot_id != 0 && message->source_boot_id != 0 &&
+                slot->peer_boot_id != message->source_boot_id) {
+                return slot;
+            }
             continue;
         }
         if (slot->peer_id != 0 && slot->peer_id != message->source_id) {
@@ -250,14 +303,106 @@ void mosaico_peer_session_reset(mosaico_peer_session_manager_t *manager)
         return;
     }
     const uint64_t device_id = manager->device_id;
+    const bool app_decides = manager->app_decides;
     const mosaico_peer_session_config_t config = manager->config;
     const mosaico_peer_session_event_cb_t event_cb = manager->event_cb;
     void *user_ctx = manager->user_ctx;
     memset(manager, 0, sizeof(*manager));
     manager->device_id = device_id;
+    manager->app_decides = app_decides;
     manager->config = config;
     manager->event_cb = event_cb;
     manager->user_ctx = user_ctx;
+}
+
+void mosaico_peer_session_set_app_decides(
+    mosaico_peer_session_manager_t *manager,
+    bool enabled)
+{
+    if (manager) {
+        manager->app_decides = enabled;
+    }
+}
+
+esp_err_t mosaico_peer_session_expect_neighbor(
+    mosaico_peer_session_manager_t *manager,
+    mosaico_edge_t local_edge,
+    uint64_t peer_id,
+    mosaico_edge_t peer_edge,
+    uint32_t now_ms)
+{
+    const int index = edge_index(local_edge);
+    uint16_t rel_rot = 0;
+    ESP_RETURN_ON_FALSE(manager && manager->event_cb && index >= 0 &&
+                        peer_id != 0 && peer_id != manager->device_id &&
+                        mosaico_topology_resolve_display_rotation(
+                            local_edge, peer_edge, &rel_rot) == ESP_OK,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid expected neighbor");
+    mosaico_peer_session_slot_t *slot = &manager->slots[index];
+    if (slot->state == MOSAICO_PEER_SESSION_COMMITTED &&
+        slot->peer_id == peer_id && slot->peer_edge == peer_edge) {
+        slot->expected_peer_id = peer_id;
+        slot->expected_peer_edge = peer_edge;
+        return ESP_OK;
+    }
+    if (slot->state == MOSAICO_PEER_SESSION_CLAIMING &&
+        slot->expected_peer_id == peer_id && slot->expected_peer_edge == peer_edge) {
+        if (slot->local_present &&
+            elapsed_ms(now_ms, slot->last_tx_ms) >= manager->config.retry_interval_ms) {
+            send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM,
+                         slot->expected_peer_id, now_ms);
+        }
+        return ESP_OK;
+    }
+    if (slot->state == MOSAICO_PEER_SESSION_WAIT_COMMIT &&
+        slot->peer_id == peer_id && slot->peer_edge == peer_edge) {
+        slot->expected_peer_id = peer_id;
+        slot->expected_peer_edge = peer_edge;
+        return ESP_OK;
+    }
+    if (slot->state != MOSAICO_PEER_SESSION_IDLE) {
+        notify_detached(manager, slot, MOSAICO_PEER_DETACH_LOCAL_RELEASE);
+        if (slot->peer_id != 0) {
+            send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_RELEASE,
+                         slot->peer_id, now_ms);
+        }
+        clear_slot_keep_expected(slot);
+    }
+    slot->local_edge = local_edge;
+    slot->expected_peer_id = peer_id;
+    slot->expected_peer_edge = peer_edge;
+    slot->relative_rotation = rel_rot;
+    if (slot->local_present) {
+        begin_claim(manager, slot, local_edge, rel_rot, now_ms);
+    }
+    return ESP_OK;
+}
+
+esp_err_t mosaico_peer_session_forget_neighbor(
+    mosaico_peer_session_manager_t *manager,
+    mosaico_edge_t local_edge,
+    uint32_t now_ms)
+{
+    const int index = edge_index(local_edge);
+    ESP_RETURN_ON_FALSE(manager && manager->event_cb && index >= 0,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid forget neighbor");
+    mosaico_peer_session_slot_t *slot = &manager->slots[index];
+    slot->expected_peer_id = 0;
+    slot->expected_peer_edge = MOSAICO_EDGE_NONE;
+    if (slot->state == MOSAICO_PEER_SESSION_IDLE) {
+        return ESP_OK;
+    }
+    notify_detached(manager, slot, MOSAICO_PEER_DETACH_LOCAL_RELEASE);
+    if (slot->peer_id == 0) {
+        clear_slot_keep_expected(slot);
+        return ESP_OK;
+    }
+    slot->state = MOSAICO_PEER_SESSION_RELEASING;
+    slot->started_ms = now_ms;
+    slot->release_tx_count = 1;
+    send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_RELEASE,
+                 slot->peer_id, now_ms);
+    return ESP_OK;
 }
 
 esp_err_t mosaico_peer_session_local_contact(
@@ -272,9 +417,11 @@ esp_err_t mosaico_peer_session_local_contact(
                         ESP_ERR_INVALID_ARG, TAG, "invalid local contact");
     mosaico_peer_session_slot_t *slot = &manager->slots[index];
     slot->local_present = true;
+    slot->local_edge = local_edge;
     slot->relative_rotation = relative_rotation;
-    if (slot->state == MOSAICO_PEER_SESSION_IDLE ||
-        slot->state == MOSAICO_PEER_SESSION_RELEASING) {
+    if ((slot->state == MOSAICO_PEER_SESSION_IDLE ||
+         slot->state == MOSAICO_PEER_SESSION_RELEASING) &&
+        slot_can_claim(manager, slot)) {
         begin_claim(manager, slot, local_edge, relative_rotation, now_ms);
     }
     return ESP_OK;
@@ -295,7 +442,7 @@ esp_err_t mosaico_peer_session_local_release(
     }
     notify_detached(manager, slot, MOSAICO_PEER_DETACH_LOCAL_RELEASE);
     if (slot->peer_id == 0) {
-        clear_slot(slot);
+        clear_slot_keep_expected(slot);
         return ESP_OK;
     }
     slot->state = MOSAICO_PEER_SESSION_RELEASING;
@@ -316,13 +463,22 @@ static void receive_claim(
         return;
     }
     if (slot->state == MOSAICO_PEER_SESSION_COMMITTED) {
+        const bool same_boot = slot->peer_boot_id == 0 ||
+            message->source_boot_id == 0 ||
+            slot->peer_boot_id == message->source_boot_id;
         if (slot->peer_id == message->source_id &&
-            slot->session_id == message->session_id) {
+            slot->session_id == message->session_id && same_boot) {
             slot->last_rx_ms = now_ms;
             send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_COMMIT,
                          slot->peer_id, now_ms);
+            return;
         }
-        return;
+        if (slot->peer_id == message->source_id && (!same_boot || manager->app_decides)) {
+            notify_detached(manager, slot, MOSAICO_PEER_DETACH_REMOTE_RELEASE);
+            clear_slot_keep_expected(slot);
+        } else {
+            return;
+        }
     }
 
     if (manager->device_id < message->source_id) {
@@ -330,7 +486,8 @@ static void receive_claim(
             begin_claim(manager, slot, slot->local_edge,
                         slot->relative_rotation, now_ms);
         } else {
-            send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM, 0, now_ms);
+            send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM,
+                         manager->app_decides ? slot->expected_peer_id : 0, now_ms);
         }
         return;
     }
@@ -342,6 +499,7 @@ static void receive_claim(
 
     slot->state = MOSAICO_PEER_SESSION_WAIT_COMMIT;
     slot->peer_id = message->source_id;
+    slot->peer_boot_id = message->source_boot_id;
     slot->session_id = message->session_id;
     slot->started_ms = now_ms;
     slot->last_rx_ms = now_ms;
@@ -364,8 +522,15 @@ static void receive_ack(
     if (slot->session_id != message->session_id || !slot->local_present) {
         return;
     }
+    if (manager->app_decides &&
+        (message->source_id != slot->expected_peer_id ||
+         message->local_edge != slot->expected_peer_edge)) {
+        return;
+    }
     if (slot->state == MOSAICO_PEER_SESSION_COMMITTED) {
-        if (slot->peer_id == message->source_id) {
+        if (slot->peer_id == message->source_id &&
+            (slot->peer_boot_id == 0 || message->source_boot_id == 0 ||
+             slot->peer_boot_id == message->source_boot_id)) {
             slot->last_rx_ms = now_ms;
             send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_COMMIT,
                          slot->peer_id, now_ms);
@@ -377,6 +542,7 @@ static void receive_ack(
     }
     slot->state = MOSAICO_PEER_SESSION_COMMITTED;
     slot->peer_id = message->source_id;
+    slot->peer_boot_id = message->source_boot_id;
     slot->peer_edge = message->local_edge;
     if (mosaico_topology_resolve_display_rotation(
             slot->local_edge, slot->peer_edge,
@@ -397,7 +563,9 @@ static void receive_commit(
     uint32_t now_ms)
 {
     if (!slot->local_present || slot->peer_id != message->source_id ||
-        slot->session_id != message->session_id) {
+        slot->session_id != message->session_id ||
+        (slot->peer_boot_id != 0 && message->source_boot_id != 0 &&
+         slot->peer_boot_id != message->source_boot_id)) {
         return;
     }
     slot->last_rx_ms = now_ms;
@@ -447,7 +615,9 @@ esp_err_t mosaico_peer_session_receive(
         message->type > MOSAICO_PEER_MSG_CONTACT_RELEASE) {
         return ESP_OK;
     }
-    if ((message->type == MOSAICO_PEER_MSG_CONTACT_CLAIM && message->target_id != 0) ||
+    if ((message->type == MOSAICO_PEER_MSG_CONTACT_CLAIM &&
+         ((!manager->app_decides && message->target_id != 0) ||
+          (manager->app_decides && message->target_id != manager->device_id))) ||
         (message->type != MOSAICO_PEER_MSG_CONTACT_CLAIM &&
          message->target_id != manager->device_id)) {
         return ESP_OK;
@@ -498,21 +668,28 @@ void mosaico_peer_session_tick(
         mosaico_peer_session_slot_t *slot = &manager->slots[i];
         switch (slot->state) {
         case MOSAICO_PEER_SESSION_CLAIMING:
-            if (elapsed_ms(now_ms, slot->started_ms) >=
+            if (!slot_can_claim(manager, slot)) {
+                clear_slot_keep_expected(slot);
+            } else if (elapsed_ms(now_ms, slot->started_ms) >=
                 manager->config.handshake_timeout_ms) {
                 begin_claim(manager, slot, slot->local_edge,
                             slot->relative_rotation, now_ms);
             } else if (elapsed_ms(now_ms, slot->last_tx_ms) >=
                        manager->config.retry_interval_ms) {
-                send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM, 0, now_ms);
+                send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_CLAIM,
+                             manager->app_decides ? slot->expected_peer_id : 0, now_ms);
             }
             break;
 
         case MOSAICO_PEER_SESSION_WAIT_COMMIT:
             if (elapsed_ms(now_ms, slot->started_ms) >=
                 manager->config.handshake_timeout_ms) {
-                begin_claim(manager, slot, slot->local_edge,
-                            slot->relative_rotation, now_ms);
+                if (slot_can_claim(manager, slot)) {
+                    begin_claim(manager, slot, slot->local_edge,
+                                slot->relative_rotation, now_ms);
+                } else {
+                    clear_slot_keep_expected(slot);
+                }
             } else if (elapsed_ms(now_ms, slot->last_tx_ms) >=
                        manager->config.retry_interval_ms) {
                 send_message(manager, slot, MOSAICO_PEER_MSG_CONTACT_ACK,
@@ -524,11 +701,11 @@ void mosaico_peer_session_tick(
             if (elapsed_ms(now_ms, slot->last_rx_ms) >=
                 manager->config.stale_timeout_ms) {
                 notify_detached(manager, slot, MOSAICO_PEER_DETACH_STALE);
-                if (slot->local_present) {
+                if (slot_can_claim(manager, slot)) {
                     begin_claim(manager, slot, slot->local_edge,
                                 slot->relative_rotation, now_ms);
                 } else {
-                    clear_slot(slot);
+                    clear_slot_keep_expected(slot);
                 }
             } else if (elapsed_ms(now_ms, slot->last_tx_ms) >=
                        manager->config.heartbeat_interval_ms) {
@@ -547,11 +724,11 @@ void mosaico_peer_session_tick(
             } else if (slot->release_tx_count >= manager->config.release_retries &&
                        elapsed_ms(now_ms, slot->last_tx_ms) >=
                        manager->config.retry_interval_ms) {
-                if (slot->local_present) {
+                if (slot_can_claim(manager, slot)) {
                     begin_claim(manager, slot, slot->local_edge,
                                 slot->relative_rotation, now_ms);
                 } else {
-                    clear_slot(slot);
+                    clear_slot_keep_expected(slot);
                 }
             }
             break;

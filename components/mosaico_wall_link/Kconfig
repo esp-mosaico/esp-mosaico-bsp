@@ -1,0 +1,26 @@
+menu "ESP-Mosaico wall link"
+
+config WALL_LINK_IMU_FLIP_X
+    bool "Invert the accelerometer X axis"
+    default n
+    help
+        The picture follows gravity assuming +X points to the panel's right
+        edge. Enable if a board reports the left edge when its right edge
+        points up.
+
+config WALL_LINK_MAG_FORCED_VALIDATION
+    bool "Trigger both BMM150 sensors once per 50 ms round"
+    default n
+    help
+        Park both BMM150 sensors in sleep, trigger each sensor once per 50 ms
+        round, and pair only conversions from those triggers.
+
+config WALL_LINK_MAG_FAST_Z
+    bool "Use 3 Z-axis repetitions on BMM150 (3.8 ms conversion vs 9.8 ms)"
+    default n
+    help
+        Layout recognition uses X and Y axes; Z is only monitored for gross
+        instability. Lowering REPZ from 14 to 2 reduces active conversion time
+        from 9.785 ms to 3.785 ms.
+
+endmenu

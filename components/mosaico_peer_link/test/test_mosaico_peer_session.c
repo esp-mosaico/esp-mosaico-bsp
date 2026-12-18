@@ -418,3 +418,38 @@ TEST_CASE("stale committed peer detaches and renegotiates", "[mosaico_peer]")
     TEST_ASSERT_NOT_NULL(latest_send(
         &recorder_a, MOSAICO_PEER_MSG_CONTACT_CLAIM));
 }
+
+TEST_CASE("app_decides mode pairs only expected neighbor and handles reboot", "[mosaico_peer]")
+{
+    mosaico_peer_session_manager_t a, b;
+    event_recorder_t ra = {0}, rb = {0};
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_init(&a, DEVICE_A_ID, NULL, record_event, &ra));
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_init(&b, DEVICE_B_ID, NULL, record_event, &rb));
+    mosaico_peer_session_set_app_decides(&a, true);
+    mosaico_peer_session_set_app_decides(&b, true);
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_local_contact(&a, MOSAICO_EDGE_RIGHT, 0, 10));
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_local_contact(&b, MOSAICO_EDGE_LEFT, 0, 10));
+    TEST_ASSERT_NULL(latest_send(&ra, MOSAICO_PEER_MSG_CONTACT_CLAIM));
+
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_expect_neighbor(&a, MOSAICO_EDGE_RIGHT, DEVICE_B_ID, MOSAICO_EDGE_LEFT, 15));
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_expect_neighbor(&b, MOSAICO_EDGE_LEFT, DEVICE_A_ID, MOSAICO_EDGE_RIGHT, 15));
+    const mosaico_peer_message_t wrong = {
+        .type = MOSAICO_PEER_MSG_CONTACT_CLAIM, .source_id = 0x020000000099ULL, .target_id = DEVICE_A_ID,
+        .session_id = 0x55, .local_edge = MOSAICO_EDGE_LEFT, .peer_edge = MOSAICO_EDGE_RIGHT, .relative_rotation = 0,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_receive(&a, &wrong, 16));
+    TEST_ASSERT_NULL(latest_send(&ra, MOSAICO_PEER_MSG_CONTACT_ACK));
+
+    complete_handshake(&a, &ra, &b, &rb);
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_COMMITTED, mosaico_peer_session_get(&a, MOSAICO_EDGE_RIGHT)->state);
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_COMMITTED, mosaico_peer_session_get(&b, MOSAICO_EDGE_LEFT)->state);
+
+    mosaico_peer_message_t reboot = message_from_event(DEVICE_B_ID, latest_send(&rb, MOSAICO_PEER_MSG_CONTACT_CLAIM));
+    reboot.source_boot_id = 99;
+    reboot.session_id = 0x9999;
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_receive(&a, &reboot, 50));
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_CLAIMING, mosaico_peer_session_get(&a, MOSAICO_EDGE_RIGHT)->state);
+
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_forget_neighbor(&b, MOSAICO_EDGE_LEFT, 60));
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_RELEASING, mosaico_peer_session_get(&b, MOSAICO_EDGE_LEFT)->state);
+}

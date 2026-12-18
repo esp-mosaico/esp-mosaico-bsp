@@ -45,12 +45,15 @@ typedef struct {
     uint16_t relative_rotation;
     uint8_t payload_len;
     uint8_t payload[MOSAICO_PEER_PAYLOAD_SIZE];
+    int64_t rx_us;
 } mosaico_peer_message_t;
 
 typedef struct {
     uint32_t network_id;
     bool manage_wifi;
     uint8_t channel;
+    char country[3];
+    uint8_t copies;
     uint8_t receive_queue_depth;
     uint16_t worker_stack_size;
     UBaseType_t worker_priority;
@@ -60,6 +63,8 @@ typedef struct {
     .network_id = MOSAICO_PEER_DEFAULT_NETWORK_ID, \
     .manage_wifi = true,                       \
     .channel = 1,                             \
+    .country = "",                            \
+    .copies = 1,                              \
     .receive_queue_depth = 32,                \
     .worker_stack_size = 4096,                \
     .worker_priority = 5,                     \
@@ -99,6 +104,16 @@ esp_err_t mosaico_peer_link_send_broadcast_to(
     uint16_t relative_rotation,
     const void *payload,
     size_t payload_len);
+
+esp_err_t mosaico_peer_link_send_broadcast_copies(
+    mosaico_peer_message_type_t type,
+    uint32_t session_id,
+    mosaico_edge_t local_edge,
+    mosaico_edge_t peer_edge,
+    uint16_t relative_rotation,
+    const void *payload,
+    size_t payload_len,
+    uint8_t copies);
 
 #ifdef __cplusplus
 }

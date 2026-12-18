@@ -420,13 +420,57 @@ esp_err_t mosaico_mesh_refresh(
     }
     mosaico_mesh_link_t *link =
         &find_node(mesh, mesh->local_id)->links[index];
-    if (!link->known || !link->active) {
+    if (!link->known) {
         return ESP_ERR_NOT_FOUND;
+    }
+    if (!link->active) {
+        if ((uint32_t)(now_ms - link->updated_ms) >= MOSAICO_MESH_RECORD_STALE_MS) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        link->sequence = ++mesh->local_sequence;
+        fill_wire(mesh, local_edge, link, wire);
+        return ESP_OK;
     }
     link->sequence = ++mesh->local_sequence;
     link->updated_ms = now_ms;
     fill_wire(mesh, local_edge, link, wire);
     return ESP_OK;
+}
+
+size_t mosaico_mesh_export_active(
+    const mosaico_mesh_t *mesh,
+    mosaico_mesh_wire_link_t *out,
+    size_t capacity)
+{
+    if (!mesh || !out || capacity == 0) {
+        return 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < mesh->node_count && count < capacity; ++i) {
+        const mosaico_mesh_node_t *node = &mesh->nodes[i];
+        if (node->boot_id == 0) {
+            continue;
+        }
+        for (size_t e = 0; e < MOSAICO_MESH_EDGE_COUNT && count < capacity; ++e) {
+            const mosaico_mesh_link_t *link = &node->links[e];
+            if (!link->known || !link->active || link->neighbor_id == 0 || link->sequence == 0) {
+                continue;
+            }
+            out[count++] = (mosaico_mesh_wire_link_t) {
+                .version = MOSAICO_MESH_WIRE_VERSION,
+                .flags = MOSAICO_MESH_LINK_ACTIVE,
+                .ttl = MOSAICO_MESH_DEFAULT_RECORD_TTL,
+                .local_edge = (uint8_t)(e + MOSAICO_EDGE_TOP),
+                .peer_edge = (uint8_t)link->peer_edge,
+                .relative_rotation = link->relative_rotation,
+                .sequence = link->sequence,
+                .boot_id = node->boot_id,
+                .origin_id = node->device_id,
+                .neighbor_id = link->neighbor_id,
+            };
+        }
+    }
+    return count;
 }
 
 esp_err_t mosaico_mesh_receive(
