@@ -3,20 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "storage_blockdev.h"
-#include "mosaico_nand_extension.h"
 #include "dhara/error.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef ESP_PLATFORM
-#include "sdkconfig.h"
-#include "freertos/task.h"
-#endif
 
 static atomic_int s_read_error;
 static atomic_int s_media_error;
@@ -33,6 +27,8 @@ static esp_err_t mutation_result(esp_err_t err) {
     return err;
 }
 
+#define CACHE_WAYS 4U
+
 typedef struct { uint64_t address, age; } cache_entry_t;
 typedef struct {
     esp_blockdev_t device;
@@ -41,30 +37,36 @@ typedef struct {
     SemaphoreHandle_t lock;
     cache_entry_t *entries;
     uint8_t *data;
-    uint8_t *candidates;
-    size_t page_size, count;
-    uint32_t candidate_pages;
+    size_t page_size, count, sets, ways;
     uint64_t clock;
 } storage_blockdev_t;
 
+static inline size_t cache_set_index(uint64_t page_idx, size_t sets) {
+    /* Mix stride powers of 2 (e.g. CTZ skip list jumps) across 4-way sets. */
+    uint32_t h = (uint32_t)page_idx * 2654435761U;
+    return (size_t)((h ^ (h >> 16)) & (sets - 1U));
+}
 static void invalidate(storage_blockdev_t *s) {
     if (s->entries) memset(s->entries, 0, s->count * sizeof(*s->entries));
     s->clock = 0;
 }
 static void invalidate_range(storage_blockdev_t *s, uint64_t address, size_t size) {
-    for (size_t i = 0; i < s->count; ++i) {
-        uint64_t page = s->entries[i].address;
-        if (s->entries[i].age && page >= address && page - address < size)
-            s->entries[i].age = 0;
+    if (!s->count) return;
+    const size_t pages = size / s->page_size;
+    if (pages >= s->count / 2U) {
+        invalidate(s);
+        return;
     }
-}
-static void candidate_range(storage_blockdev_t *s, uint64_t address, size_t size, bool set) {
-    if (!s->candidates) return;
-    uint32_t first = address / s->page_size, count = size / s->page_size;
-    for (uint32_t p = first; p < first + count && p < s->candidate_pages; ++p) {
-        const uint8_t bit = 1U << (p % 8);
-        if (set) s->candidates[p / 8] |= bit;
-        else s->candidates[p / 8] &= (uint8_t)~bit;
+    const uint64_t first_page = address / s->page_size;
+    for (size_t p = 0; p < pages; ++p) {
+        const uint64_t page_idx = first_page + p;
+        const uint64_t page_addr = page_idx * s->page_size;
+        const size_t base = cache_set_index(page_idx, s->sets) * s->ways;
+        for (size_t w = 0; w < s->ways; ++w) {
+            if (s->entries[base + w].age && s->entries[base + w].address == page_addr) {
+                s->entries[base + w].age = 0;
+            }
+        }
     }
 }
 static bool valid_range(esp_blockdev_handle_t dev, uint64_t address, size_t size) {
@@ -79,16 +81,22 @@ static esp_err_t read_pages(esp_blockdev_handle_t dev, uint8_t *dst, size_t capa
     xSemaphoreTake(s->lock, portMAX_DELAY);
     esp_err_t err = ESP_OK;
     for (size_t offset = 0; offset < size; offset += s->page_size) {
+        const uint64_t page_addr = address + offset;
         size_t victim = 0, hit = s->count;
         /* A wrap is practically unreachable, but must never create age=0 for
          * a valid entry: zero is the invalid marker. */
         if (s->clock == UINT64_MAX) invalidate(s);
-        for (size_t i = 0; i < s->count; ++i) {
-            if (s->entries[i].age && s->entries[i].address == address + offset) {
-                hit = i;
-                break;
+        if (s->count) {
+            const size_t base = cache_set_index(page_addr / s->page_size, s->sets) * s->ways;
+            victim = base;
+            for (size_t w = 0; w < s->ways; ++w) {
+                const size_t slot = base + w;
+                if (s->entries[slot].age && s->entries[slot].address == page_addr) {
+                    hit = slot;
+                    break;
+                }
+                if (s->entries[slot].age < s->entries[victim].age) victim = slot;
             }
-            if (s->entries[i].age < s->entries[victim].age) victim = i;
         }
         if (hit < s->count) {
             memcpy(dst + offset, s->data + hit * s->page_size, s->page_size);
@@ -97,14 +105,19 @@ static esp_err_t read_pages(esp_blockdev_handle_t dev, uint8_t *dst, size_t capa
         }
         uint8_t *buffer = s->count ? s->data + victim * s->page_size : dst + offset;
         if (s->count) s->entries[victim].age = 0;
-        err = s->source->ops->read(s->source, buffer, s->page_size, address + offset, s->page_size);
+        const uint8_t prev_ro = s->source->device_flags.read_only;
+        if (dev->device_flags.read_only) {
+            s->source->device_flags.read_only = 1;
+        }
+        err = s->source->ops->read(s->source, buffer, s->page_size, page_addr, s->page_size);
+        s->source->device_flags.read_only = prev_ro;
         if (err != ESP_OK) {
             atomic_store(&s_read_error, err);
             invalidate(s);
             break;
         }
         if (s->count) {
-            s->entries[victim] = (cache_entry_t){address + offset, ++s->clock};
+            s->entries[victim] = (cache_entry_t){page_addr, ++s->clock};
             memcpy(dst + offset, buffer, s->page_size);
         }
     }
@@ -120,7 +133,6 @@ static esp_err_t write_pages(esp_blockdev_handle_t dev, const uint8_t *src, uint
     xSemaphoreTake(s->lock, portMAX_DELAY);
     atomic_fetch_add(&s_generation, 1);
     invalidate_range(s, address, size);
-    candidate_range(s, address, size, true);
     esp_err_t err = s->source->ops->write ? mutation_result(s->source->ops->write(s->source, src, address, size)) : ESP_ERR_NOT_SUPPORTED;
     if (err != ESP_OK) invalidate(s);
     xSemaphoreGive(s->lock);
@@ -133,16 +145,16 @@ static esp_err_t erase_pages(esp_blockdev_handle_t dev, uint64_t address, size_t
     atomic_fetch_add(&s_generation, 1);
     invalidate_range(s, address, size);
     esp_err_t err = s->source->ops->erase ? mutation_result(s->source->ops->erase(s->source, address, size)) : ESP_ERR_NOT_SUPPORTED;
-    if (err == ESP_OK) candidate_range(s, address, size, false);
-    else invalidate(s);
+    if (err != ESP_OK) invalidate(s);
     xSemaphoreGive(s->lock);
     return err;
 }
 static esp_err_t sync_pages(esp_blockdev_handle_t dev) {
     storage_blockdev_t *s = dev->ctx;
     xSemaphoreTake(s->lock, portMAX_DELAY);
-    invalidate(s);
+    /* Write/erase paths already invalidate touched pages before forwarding; keep valid reads on success. */
     esp_err_t err = s->source->ops->sync ? mutation_result(s->source->ops->sync(s->source)) : ESP_OK;
+    if (err != ESP_OK) invalidate(s);
     xSemaphoreGive(s->lock);
     return err;
 }
@@ -152,8 +164,6 @@ static esp_err_t ioctl_pages(esp_blockdev_handle_t dev, const uint8_t command, v
     atomic_fetch_add(&s_generation, 1);
     invalidate(s);
     esp_err_t err = s->source->ops->ioctl ? mutation_result(s->source->ops->ioctl(s->source, command, args)) : ESP_ERR_NOT_SUPPORTED;
-    if (err == ESP_OK && command == MOSAICO_NAND_DISCARD_ALL && s->candidates)
-        memset(s->candidates, 0, ((size_t)s->candidate_pages + 7) / 8);
     if (err != ESP_OK) invalidate(s);
     xSemaphoreGive(s->lock);
     return err;
@@ -164,10 +174,12 @@ static esp_err_t release_pages(esp_blockdev_handle_t dev) {
     esp_err_t err = s->source->ops->release(s->source);
     vSemaphoreDelete(s->lock);
     free(s->entries);
+    s->entries = NULL;
     free(s->data);
-    free(s->candidates);
+    s->data = NULL;
     if (s->owner && *s->owner == dev) *s->owner = NULL;
     free(s);
+    s = NULL;
     return err;
 }
 static const esp_blockdev_ops_t ops = {
@@ -187,83 +199,36 @@ esp_err_t storage_blockdev_wrap(esp_blockdev_handle_t source, size_t cache_bytes
     s->source = source;
     s->owner = out;
     s->page_size = source->geometry.read_size;
-    s->count = cache_bytes / s->page_size;
+    size_t raw_slots = cache_bytes / s->page_size;
+    if (raw_slots >= CACHE_WAYS) {
+        size_t sets = 1U;
+        const size_t max_sets = raw_slots / CACHE_WAYS;
+        while ((sets << 1) <= max_sets) sets <<= 1;
+        s->sets = sets;
+        s->ways = CACHE_WAYS;
+        s->count = sets * CACHE_WAYS;
+    } else if (raw_slots > 0) {
+        s->sets = 1U;
+        s->ways = raw_slots;
+        s->count = raw_slots;
+    }
     if (s->count) {
-        s->entries = heap_caps_calloc(s->count, sizeof(*s->entries), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        s->entries = heap_caps_calloc(s->count, sizeof(*s->entries), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s->entries) {
+            s->entries = heap_caps_calloc(s->count, sizeof(*s->entries), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
         s->data = heap_caps_malloc(s->count * s->page_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s->entries || !s->data) {
             free(s->entries); free(s->data);
-            s->entries = NULL; s->data = NULL; s->count = 0;
+            s->entries = NULL; s->data = NULL; s->count = 0; s->sets = 0; s->ways = 0;
             ESP_LOGW("mosaico_nand_storage", "NAND read cache allocation failed; using uncached reads");
         }
     }
     s->device = *source;
     s->device.ctx = s;
     s->device.ops = &ops;
-#if CONFIG_MOSAICO_NAND_STORAGE_RECLAIM
-    uint64_t pages = source->geometry.disk_size / s->page_size;
-    if (pages && pages <= UINT32_MAX) {
-        s->candidate_pages = pages;
-        size_t bytes = (pages + 7) / 8;
-        s->candidates = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        /* First pass includes historical mappings. Later writes re-arm only
-         * the touched logical pages; an allocation failure disables reclaim. */
-        if (s->candidates) memset(s->candidates, 0xff, bytes);
-    }
-#endif
     *out = &s->device;
     ESP_LOGI("mosaico_nand_storage", "NAND logical read cache: page=%u slots=%u psram_bytes=%u",
              (unsigned)s->page_size, (unsigned)s->count, (unsigned)(s->count * s->page_size));
     return ESP_OK;
-}
-
-esp_err_t storage_blockdev_reclaim(esp_blockdev_handle_t dev, const uint8_t *live,
-                                   uint32_t pages, uint32_t *examined, uint32_t *discarded) {
-    if (!dev || !live || !examined || !discarded) return ESP_ERR_INVALID_ARG;
-    *examined = *discarded = 0;
-#if CONFIG_MOSAICO_NAND_STORAGE_RECLAIM
-    storage_blockdev_t *s = dev->ctx;
-    if (!s->candidates || !s->source->ops->ioctl || !s->source->ops->sync)
-        return ESP_ERR_NOT_SUPPORTED;
-    if (!pages || pages > s->candidate_pages ||
-        (uint64_t)pages * s->page_size != dev->geometry.disk_size)
-        return ESP_ERR_INVALID_SIZE;
-    xSemaphoreTake(s->lock, portMAX_DELAY);
-    int64_t slice = esp_timer_get_time();
-    esp_err_t err = ESP_OK;
-    while (*examined < pages) {
-        uint32_t p = *examined;
-        ++*examined;
-        const uint8_t bit = 1U << (p % 8);
-        if ((s->candidates[p / 8] & bit) && !(live[p / 8] & bit)) {
-            if (!*discarded) invalidate(s);
-            esp_blockdev_cmd_arg_erase_t range = {
-                .start_addr = (uint64_t)p * s->page_size, .erase_len = s->page_size};
-            err = mutation_result(s->source->ops->ioctl(s->source, ESP_BLOCKDEV_CMD_MARK_DELETED, &range));
-            if (err != ESP_OK) break;
-            s->candidates[p / 8] &= (uint8_t)~bit;
-            ++*discarded;
-        }
-        /* Finish the complete candidate sweep: a fixed per-job quota can fall
-         * behind a large download and reproduce the same aging problem. Yield
-         * without releasing the FS/device locks or invalidating the snapshot. */
-        if (esp_timer_get_time() - slice >= 20000) {
-#ifdef ESP_PLATFORM
-            vTaskDelay(1);
-#endif
-            slice = esp_timer_get_time();
-        }
-    }
-    /* Persist completed trims even when a later operation failed. Logical
-     * roots were already durable; interrupted maintenance only leaks space. */
-    if (*discarded) {
-        esp_err_t sync = mutation_result(s->source->ops->sync(s->source));
-        if (err == ESP_OK) err = sync;
-    }
-    xSemaphoreGive(s->lock);
-    return err;
-#else
-    (void)pages;
-    return ESP_ERR_NOT_SUPPORTED;
-#endif
 }

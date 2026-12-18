@@ -9,31 +9,24 @@ its manifest resolves the BSP and patched drivers from the same revision.
 #include "mosaico_nand_storage.h"
 
 ESP_ERROR_CHECK(mosaico_nand_storage_mount(NULL)); // Retains /nand; never formats.
-// Use normal VFS file IO. Close all files/directories before maintenance.
-esp_err_t maintenance = mosaico_nand_storage_reclaim();
+// Use normal VFS file IO and query usage with mosaico_nand_storage_info().
 ```
 
 - Clock defaults to the BSP selection (80 MHz, with 40 MHz available). A nonzero
-  storage clock override or explicit config takes priority. QIO bootstrap uses
-  single IO at up to 20 MHz and the driver's detected-chip QE policy.
+  storage clock override or explicit config takes priority. Quad SPI initializes
+  in a single pass (`data_io_default_level`) with QE bit readback verification.
 - Default read cache: 128 KiB PSRAM; allocation failure uses uncached IO.
-  Lookahead: 8 KiB using LittleFS's allocation policy. Reclamation uses two
-  bitmaps of about 8 KiB PSRAM each for a 1 Gbit device, plus cache metadata.
-- QIO, short-command polling, Dhara path caching and explicit post-commit
-  reclamation are enabled by default. Existing explicit settings remain valid.
+  Lookahead: 8 KiB using LittleFS's allocation policy.
+- QIO, short-command polling and Dhara path/L2P/metapage caching are enabled by
+  default. Existing explicit settings remain valid.
 - Data writes remain synchronous. Geometry, ECC, bad-block handling and existing
   filesystems are retained. Mount failure never formats or grows a volume.
 - An uncorrectable page met by write/trim garbage collection fails every later
   mutation, so it reports `RECOVERABLE_FORMAT` until format or remount. Read
   errors stay `RETRYABLE_IO`.
-- Call `reclaim()` after committed changes. It synchronizes the root and trims
-  only unreachable pages under the VFS lock, rejecting any open file/directory.
-  A cold sweep can take seconds; yielding CPU does not release the VFS lock.
-  Failed maintenance does not roll back a committed application transaction.
 - Stop and drain every VFS user before `unmount()` or explicit `format()`.
   Formatting clears logical mappings and recreates LittleFS; obtain user
-  confirmation in the application. Lifecycle/maintenance calls are serialized;
-  cancellation callbacks must not perform IO or reenter storage APIs.
+  confirmation in the application. Lifecycle calls are serialized.
 - One volume uses the whole board NAND. `format()` sizes it 2% of the NAND blocks
   below the current FTL capacity, so bad blocks up to the NAND's lifetime
   allowance keep it mountable. Volumes formatted before this reserve keep their

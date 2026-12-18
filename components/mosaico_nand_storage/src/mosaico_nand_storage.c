@@ -5,16 +5,11 @@
 #include "mosaico_nand_storage.h"
 #include "storage_blockdev.h"
 #include "storage_volume.h"
-#include "storage_reclaim.h"
-#include "mosaico_nand_extension.h"
-#include "mosaico_littlefs_extension.h"
 #include "esp_littlefs.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include <stdatomic.h>
 #include <string.h>
-#define ESP_LITTLEFS_RAW_API
-#include "lfs.h"
 
 typedef struct {
     esp_blockdev_handle_t blockdev;
@@ -88,13 +83,18 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
             return err;
         }
     }
+    /* Capture raw WL disk capacity before trimming to volume_bytes so full-device TRIM hits the O(1) fast-path. */
+    const uint64_t full_disk_size = ctx->blockdev->geometry.disk_size;
     /* Dhara capacity can change as its bad-block estimate is restored. Keep
      * existing geometry unless the user requested a new filesystem. */
     ctx->blockdev->geometry.disk_size = volume_bytes;
 
     if (format) {
-        uint32_t confirm = MOSAICO_NAND_DISCARD_CONFIRM;
-        err = ctx->blockdev->ops->ioctl(ctx->blockdev, MOSAICO_NAND_DISCARD_ALL, &confirm);
+        esp_blockdev_cmd_arg_erase_t trim_all = {
+            .start_addr = 0,
+            .erase_len = (size_t)full_disk_size,
+        };
+        err = ctx->blockdev->ops->ioctl(ctx->blockdev, ESP_BLOCKDEV_CMD_MARK_DELETED, &trim_all);
         if (err == ESP_OK) err = esp_littlefs_format_blockdev(ctx->blockdev);
         if (err != ESP_OK) {
             atomic_store(&s_recoverability,
@@ -151,18 +151,10 @@ esp_err_t mosaico_nand_storage_mount(const mosaico_nand_storage_config_t *config
     return err;
 }
 
-static esp_err_t require_closed(struct lfs *fs, esp_blockdev_handle_t dev, void *arg)
-{
-    (void)dev; (void)arg;
-    return fs->mlist ? ESP_ERR_INVALID_STATE : ESP_OK;
-}
-
 static esp_err_t unmount(nand_storage_context_t *ctx)
 {
     if (!ctx->mounted) return ESP_OK;
-    esp_err_t err = mosaico_littlefs_with_fs(ctx->blockdev, require_closed, NULL);
-    if (err != ESP_OK) return err;
-    err = esp_vfs_littlefs_unregister_blockdev(ctx->blockdev);
+    esp_err_t err = esp_vfs_littlefs_unregister_blockdev(ctx->blockdev);
     if (err == ESP_OK) {
         ctx->mounted = false;
         ctx->usage_valid = false;
@@ -218,14 +210,13 @@ mosaico_nand_storage_recoverability_t mosaico_nand_storage_recoverability(void)
     return (mosaico_nand_storage_recoverability_t)atomic_load(&s_recoverability);
 }
 
-esp_err_t mosaico_nand_storage_info(uint64_t *total, uint64_t *used,
-                                  bool (*cancel)(void *), void *arg)
+esp_err_t mosaico_nand_storage_info(uint64_t *total, uint64_t *used)
 {
     if (!total || !used) return ESP_ERR_INVALID_ARG;
     if (!begin_operation()) return ESP_ERR_INVALID_STATE;
     nand_storage_context_t *ctx = &s_nand_storage;
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (!ctx->mounted || (cancel && cancel(arg))) goto done;
+    if (!ctx->mounted) goto done;
     uint32_t generation = storage_blockdev_generation();
     if (ctx->usage_valid && ctx->usage_generation == generation) {
         *total = ctx->usage_total;
@@ -234,8 +225,7 @@ esp_err_t mosaico_nand_storage_info(uint64_t *total, uint64_t *used,
         goto done;
     }
     size_t t = 0, u = 0;
-    err = mosaico_littlefs_usage(ctx->blockdev, &t, &u, cancel, arg);
-    if (err == ESP_OK && cancel && cancel(arg)) err = ESP_ERR_INVALID_STATE;
+    err = esp_littlefs_blockdev_info(ctx->blockdev, &t, &u);
     if (err == ESP_OK) {
         *total = t; *used = u;
         ctx->usage_total = t; ctx->usage_used = u;
@@ -245,20 +235,4 @@ esp_err_t mosaico_nand_storage_info(uint64_t *total, uint64_t *used,
 done:
     atomic_flag_clear(&s_operation);
     return err;
-}
-
-esp_err_t mosaico_nand_storage_reclaim(void)
-{
-#if CONFIG_MOSAICO_NAND_STORAGE_RECLAIM
-    if (!begin_operation()) return ESP_ERR_INVALID_STATE;
-    nand_storage_context_t *ctx = &s_nand_storage;
-    storage_reclaim_stats_t stats = {0};
-    esp_err_t err = ctx->mounted ?
-        mosaico_littlefs_with_fs(ctx->blockdev, storage_reclaim_run, &stats) : ESP_ERR_INVALID_STATE;
-    ctx->usage_valid = false;
-    atomic_flag_clear(&s_operation);
-    return err;
-#else
-    return ESP_ERR_NOT_SUPPORTED;
-#endif
 }

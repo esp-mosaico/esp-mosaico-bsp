@@ -6,7 +6,6 @@
 #include "bsp/esp_mosaico.h"
 #include "esp_check.h"
 #include "esp_log.h"
-#include "mosaico_nand_extension.h"
 #include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,8 +15,6 @@ static spi_device_handle_t s_spi_device;
 static spi_nand_flash_device_t *s_flash;
 static bool s_bus_initialized;
 static bool s_power_save;
-
-#define NAND_BOOTSTRAP_MAX_CLOCK_HZ (20 * 1000 * 1000)
 
 /* Serialize lifecycle operations without holding a spinlock during SPI IO.
  * Callers still own synchronization against live filesystem/page users. */
@@ -60,7 +57,11 @@ static esp_err_t release_resources(void)
         if (first_error == ESP_OK) {
             first_error = ret;
         }
-        if (ret == ESP_OK) s_bus_initialized = false;
+        if (ret == ESP_OK) {
+            s_bus_initialized = false;
+            (void)gpio_reset_pin(BSP_NAND_HOLD);
+            (void)gpio_reset_pin(BSP_NAND_WP);
+        }
     }
     return first_error;
 }
@@ -79,49 +80,6 @@ static esp_err_t configure_control_pin(gpio_num_t pin)
     return gpio_set_level(pin, 1);
 }
 
-static esp_err_t bootstrap_quad_mode(const spi_device_interface_config_t *device_config, int max_transfer_sz)
-{
-    /* IO2/IO3 are still WP/HOLD until QE is enabled. Use a low single-IO
-     * clock for detection/configuration, preserving slower caller settings. */
-    spi_device_interface_config_t bootstrap_config = *device_config;
-    if (bootstrap_config.clock_speed_hz > NAND_BOOTSTRAP_MAX_CLOCK_HZ) {
-        bootstrap_config.clock_speed_hz = NAND_BOOTSTRAP_MAX_CLOCK_HZ;
-    }
-    const spi_bus_config_t bus_config = {
-        .mosi_io_num = BSP_NAND_D,
-        .miso_io_num = BSP_NAND_Q,
-        .sclk_io_num = BSP_NAND_CLK,
-        .quadhd_io_num = GPIO_NUM_NC,
-        .quadwp_io_num = GPIO_NUM_NC,
-        .max_transfer_sz = max_transfer_sz,
-    };
-    esp_err_t ret = spi_bus_initialize(BSP_NAND_SPI_HOST, &bus_config, SPI_DMA_CH_AUTO);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-    s_bus_initialized = true;
-    ret = spi_bus_add_device(BSP_NAND_SPI_HOST, &bootstrap_config, &s_spi_device);
-    if (ret == ESP_OK) {
-        ret = mosaico_nand_prepare_quad(s_spi_device);
-    }
-    if (ret == ESP_OK) {
-        ret = spi_bus_remove_device(s_spi_device);
-        if (ret == ESP_OK) {
-            s_spi_device = NULL;
-        }
-    }
-    if (ret == ESP_OK) {
-        ret = spi_bus_free(BSP_NAND_SPI_HOST);
-        if (ret == ESP_OK) {
-            s_bus_initialized = false;
-        }
-    }
-    if (ret != ESP_OK) {
-        (void)release_resources();
-    }
-    return ret;
-}
-
 static esp_err_t initialize_bus(const bsp_nand_flash_config_t *config,
                                  bsp_nand_flash_config_t *active)
 {
@@ -136,8 +94,10 @@ static esp_err_t initialize_bus(const bsp_nand_flash_config_t *config,
                         active->io_mode >= SPI_NAND_IO_MODE_SIO && active->io_mode <= SPI_NAND_IO_MODE_QIO,
                         ESP_ERR_INVALID_ARG, TAG, "Invalid NAND configuration");
     const bool quad = active->io_mode == SPI_NAND_IO_MODE_QOUT || active->io_mode == SPI_NAND_IO_MODE_QIO;
-    ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_HOLD), TAG, "release NAND HOLD failed");
-    ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_WP), TAG, "release NAND WP failed");
+    if (!quad) {
+        ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_HOLD), TAG, "release NAND HOLD failed");
+        ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_WP), TAG, "release NAND WP failed");
+    }
     const spi_device_interface_config_t device_config = {
         .command_bits = 8,
         .clock_speed_hz = active->clock_speed_hz,
@@ -146,10 +106,6 @@ static esp_err_t initialize_bus(const bsp_nand_flash_config_t *config,
         .queue_size = active->queue_size,
         .flags = active->flags,
     };
-    if (quad) {
-        ESP_RETURN_ON_ERROR(bootstrap_quad_mode(&device_config, active->max_transfer_sz), TAG,
-                            "bootstrap NAND quad mode failed");
-    }
     const spi_bus_config_t bus_config = {
         .mosi_io_num = BSP_NAND_D,
         .miso_io_num = BSP_NAND_Q,
