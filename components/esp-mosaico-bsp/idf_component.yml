@@ -27,7 +27,7 @@ dependencies:
   espressif/esp_lcd_touch_cst9220: ^0.1
 
   espressif/spi_nand_flash:
-    version: "==1.4.4"
+    version: "==1.5.1"
     override_path: ../espressif__spi_nand_flash
     public: true
 

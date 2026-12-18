@@ -11,9 +11,24 @@
 #include "esp_err.h"
 #include "spi_nand_flash.h"
 #include "nand.h"
+#include "nand_impl.h"
 #include "nand_linux_mmap_emul.h"
+#include "nand_ecc_decode.h"
 
 static const char *TAG = "nand_linux";
+
+void nand_deinit_device(spi_nand_flash_device_t *handle)
+{
+    if (handle == NULL) {
+        return;
+    }
+    free(handle->work_buffer);
+    free(handle->read_buffer);
+    if (handle->mutex) {
+        vSemaphoreDelete(handle->mutex);
+    }
+    free(handle);
+}
 
 /* OOB marker layout at page data offset `page_size` (matches nand_impl.c HW path):
  * bytes 0-1: bad-block marker (0xFFFF = good / erased, 0x0000 = bad)
@@ -101,11 +116,13 @@ esp_err_t nand_init_device(spi_nand_flash_config_t *config, spi_nand_flash_devic
 
     memcpy(&(*handle)->config, config, sizeof(spi_nand_flash_config_t));
 
-    (*handle)->chip.ecc_data.ecc_status_reg_len_in_bits = 2;
     (*handle)->chip.ecc_data.ecc_data_refresh_threshold = 4;
+    (*handle)->chip.ecc_data.ecc_status_reg_len_in_bits = 2;
+    (*handle)->ecc_decoder = &nand_ecc_decoder_2bit_default;
     (*handle)->chip.log2_ppb = 6;         // 64 pages per block is standard
     (*handle)->chip.log2_page_size = 11;  // 2048 bytes per page is fairly standard
     (*handle)->chip.num_planes = 1;
+    (*handle)->chip.num_luns_per_target = 1;
     (*handle)->chip.flags = 0;
     (*handle)->chip.page_size = 1 << (*handle)->chip.log2_page_size;
     (*handle)->chip.block_size = (1 << (*handle)->chip.log2_ppb) * (*handle)->chip.page_size;
@@ -118,7 +135,7 @@ esp_err_t nand_init_device(spi_nand_flash_config_t *config, spi_nand_flash_devic
     (*handle)->read_buffer = heap_caps_malloc((*handle)->chip.page_size, MALLOC_CAP_DEFAULT);
     ESP_GOTO_ON_FALSE((*handle)->read_buffer != NULL, ESP_ERR_NO_MEM, fail, TAG, "nomem");
 
-    (*handle)->mutex = xSemaphoreCreateMutex();
+    (*handle)->mutex = xSemaphoreCreateRecursiveMutex();
     if (!(*handle)->mutex) {
         ret = ESP_ERR_NO_MEM;
         goto fail;
@@ -126,12 +143,7 @@ esp_err_t nand_init_device(spi_nand_flash_config_t *config, spi_nand_flash_devic
     return ret;
 
 fail:
-    free((*handle)->work_buffer);
-    free((*handle)->read_buffer);
-    if ((*handle)->mutex) {
-        vSemaphoreDelete((*handle)->mutex);
-    }
-    free(*handle);
+    nand_deinit_device(*handle);
     *handle = NULL;
     return ret;
 }
@@ -218,13 +230,9 @@ esp_err_t nand_prog(spi_nand_flash_device_t *handle, uint32_t page, const uint8_
     esp_err_t ret = ESP_OK;
     uint32_t data_offset = page * handle->chip.emulated_page_size;
 
-    // Same contract as the SPI implementation: once the page is written, report ESP_ERR_NOT_FINISHED
-    if (nand_emul_write(handle, data_offset, data, handle->chip.page_size) != ESP_OK ||
-            nand_emul_write(handle, data_offset + handle->chip.page_size,
-                            s_oob_used_page_markers, sizeof(s_oob_used_page_markers)) != ESP_OK) {
-        ESP_LOGE(TAG, "Error in nand_prog after writing the page");
-        return ESP_ERR_NOT_FINISHED;
-    }
+    ESP_RETURN_ON_ERROR(nand_emul_write(handle, data_offset, data, handle->chip.page_size), TAG, "Error in nand_prog %d", ret);
+    ESP_RETURN_ON_ERROR(nand_emul_write(handle, data_offset + handle->chip.page_size,
+                                        s_oob_used_page_markers, sizeof(s_oob_used_page_markers)), TAG, "Error in nand_prog %d", ret);
 
     return ret;
 }
@@ -264,13 +272,10 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
 
     ESP_RETURN_ON_ERROR(nand_emul_read(handle, (size_t)src_offset, (void *)handle->read_buffer, handle->chip.page_size),
                         TAG, "Error in nand_copy %d", ret);
-    // Same contract as the SPI implementation: once dst is written, report ESP_ERR_NOT_FINISHED
-    if (nand_emul_write(handle, (size_t)dst_offset, (void *)handle->read_buffer, handle->chip.page_size) != ESP_OK ||
-            nand_emul_write(handle, (size_t)dst_offset + handle->chip.page_size,
-                            s_oob_used_page_markers, sizeof(s_oob_used_page_markers)) != ESP_OK) {
-        ESP_LOGE(TAG, "Error in nand_copy after writing dst");
-        return ESP_ERR_NOT_FINISHED;
-    }
+    ESP_RETURN_ON_ERROR(nand_emul_write(handle, (size_t)dst_offset, (void *)handle->read_buffer, handle->chip.page_size),
+                        TAG, "Error in nand_copy %d", ret);
+    ESP_RETURN_ON_ERROR(nand_emul_write(handle, (size_t)dst_offset + handle->chip.page_size,
+                                        s_oob_used_page_markers, sizeof(s_oob_used_page_markers)), TAG, "Error in nand_copy %d", ret);
 
     return ret;
 }

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -11,13 +11,18 @@
 #include "nand.h"
 #include "spi_nand_oper.h"
 #include "nand_flash_devices.h"
+#include "nand_ecc_decode.h"
+#include "nand_xtx_ecc_decode.h"
 
 static const char *TAG = "nand_xtx";
 
+static const nand_ecc_decoder_t s_xtx_ecc_decoder = { .decode = nand_xtx_ecc_decode };
+
 esp_err_t spi_nand_xtx_init(spi_nand_flash_device_t *dev)
 {
+    esp_err_t ret = ESP_OK;
     uint8_t device_id = 0;
-    ESP_RETURN_ON_ERROR(spi_nand_read_device_id(dev, &device_id, sizeof(device_id)), TAG, "%s, Failed to get the device ID", __func__);
+    ESP_RETURN_ON_ERROR(spi_nand_read_device_id(dev, &device_id, sizeof(device_id)), TAG, "%s, Failed to get the device ID %d", __func__, ret);
     dev->device_info.device_id = device_id;
     snprintf(dev->device_info.chip_name, sizeof(dev->device_info.chip_name),
              "xtx-0x%02" PRIx8, device_id);
@@ -28,8 +33,9 @@ esp_err_t spi_nand_xtx_init(spi_nand_flash_device_t *dev)
     dev->chip.erase_block_delay_us = 3500;
     dev->chip.program_page_delay_us = 650;
     dev->chip.read_page_delay_us = 50;
+    dev->ecc_decoder = &s_xtx_ecc_decoder;
     switch (device_id) {
-    case XTX_DI_37: //XT26G08D
+    case XTX_DI_37: // XT26G08D - 8 bits/528B ECC strength (ECC always on)
         dev->chip.num_blocks = 4096;
         dev->chip.log2_ppb = 6;        // 64 pages per block
         dev->chip.log2_page_size = 12; // 4096 bytes per page

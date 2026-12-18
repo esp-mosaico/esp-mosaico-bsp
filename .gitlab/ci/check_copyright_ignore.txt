@@ -5,3 +5,4 @@ components/espressif__dhara/dhara/dhara/journal.c
 components/espressif__dhara/dhara/dhara/journal.h
 components/espressif__dhara/dhara/dhara/map.c
 components/espressif__dhara/dhara/dhara/map.h
+components/espressif__spi_nand_flash/src/nand_diag_api.c

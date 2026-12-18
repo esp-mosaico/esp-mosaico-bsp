@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ * SPDX-License-Identifier: Apache-2.0
+ */
 #pragma once
 #include "spi_nand_flash.h"
 
@@ -8,10 +11,8 @@
 static inline esp_err_t spi_nand_transmit(const spi_nand_flash_config_t *config,
                                          spi_transaction_t *transaction)
 {
-    const bool short_read = transaction->length == 0 &&
-        ((transaction->cmd == 0x13 && transaction->rxlength == 0) ||
-         (transaction->cmd == 0x0f && transaction->addr == 0xc0 && transaction->rxlength == 8));
-    if (config->poll_short_commands && (config->flags & SPI_DEVICE_HALFDUPLEX) && short_read) {
+    const bool poll_xfer = transaction->length == 0 && transaction->rxlength <= 2048U * 8U;
+    if (config->poll_short_commands && (config->flags & SPI_DEVICE_HALFDUPLEX) && poll_xfer) {
         return spi_device_polling_transmit(config->device_handle, transaction);
     }
     return spi_device_transmit(config->device_handle, transaction);

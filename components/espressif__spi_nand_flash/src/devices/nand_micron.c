@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2015-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -11,13 +11,15 @@
 #include "nand.h"
 #include "spi_nand_oper.h"
 #include "nand_flash_devices.h"
+#include "nand_ecc_decode.h"
 
 static const char *TAG = "nand_micron";
 
 esp_err_t spi_nand_micron_init(spi_nand_flash_device_t *dev)
 {
+    esp_err_t ret = ESP_OK;
     uint8_t device_id = 0;
-    ESP_RETURN_ON_ERROR(spi_nand_read_device_id(dev, &device_id, sizeof(device_id)), TAG, "%s, Failed to get the device ID", __func__);
+    ESP_RETURN_ON_ERROR(spi_nand_read_device_id(dev, &device_id, sizeof(device_id)), TAG, "%s, Failed to get the device ID %d", __func__, ret);
     dev->device_info.device_id = device_id;
     snprintf(dev->device_info.chip_name, sizeof(dev->device_info.chip_name),
              "micron-0x%02" PRIx8, device_id);
@@ -26,24 +28,25 @@ esp_err_t spi_nand_micron_init(spi_nand_flash_device_t *dev)
     dev->chip.has_quad_enable_bit = 0;
     dev->chip.quad_enable_bit_pos = 0;
     dev->chip.ecc_data.ecc_status_reg_len_in_bits = 3;
+    dev->ecc_decoder = &nand_ecc_decoder_3bit;
     dev->chip.erase_block_delay_us = 2000;
     switch (device_id) {
-    case MICRON_DI_34:
+    case MICRON_DI_34: // MT29F4G01ABAFDWB, MT29F4G01ABAFD12 (3.3 V) - 8 bits/sector ECC strength
         dev->chip.read_page_delay_us = 115;
         dev->chip.program_page_delay_us = 240;
         dev->chip.num_blocks = 2048;
         dev->chip.log2_ppb = 6;        // 64 pages per block
         dev->chip.log2_page_size = 12; // 4096 bytes per page
         break;
-    case MICRON_DI_14:
-    case MICRON_DI_15:
+    case MICRON_DI_14: // MT29F1G01ABAFDSF, MT29F1G01ABAFD12, MT29F1G01ABAFDWB (3.3 V) - 8 bits/sector ECC strength
+    case MICRON_DI_15: // M78A 1Gb 1.8 V variant of 0x14 - 8 bits/sector ECC strength
         dev->chip.read_page_delay_us = 46;
         dev->chip.program_page_delay_us = 220;
         dev->chip.num_blocks = 1024;
         dev->chip.log2_ppb = 6;          // 64 pages per block
         dev->chip.log2_page_size = 11;   // 2048 bytes per page
         break;
-    case MICRON_DI_24:
+    case MICRON_DI_24: // MT29F2G01ABAGDSF, MT29F2G01ABAGD12, MT29F2G01ABAGDWB - 8 bits/sector ECC strength
         dev->chip.read_page_delay_us = 55;
         dev->chip.program_page_delay_us = 220;
         dev->chip.num_blocks = 2048;
