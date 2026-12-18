@@ -175,6 +175,89 @@ static void clear_recovery(struct dhara_journal *j)
                   DHARA_JOURNAL_F_ENUM_DONE);
 }
 
+#define META_CACHE_WAYS 4U
+
+static void meta_cache_invalidate_all(struct dhara_journal *j)
+{
+    if (!j->meta_cache_sets || !j->meta_cache_tags) {
+        return;
+    }
+
+    const uint32_t total = j->meta_cache_sets * META_CACHE_WAYS;
+    uint32_t i;
+
+    for (i = 0; i < total; i++) {
+        j->meta_cache_tags[i] = DHARA_PAGE_NONE;
+    }
+    j->meta_cache_clock = 0;
+}
+
+static inline uint32_t meta_cache_set_index(const struct dhara_journal *j,
+                                            dhara_page_t cp)
+{
+    uint32_t h = (cp >> j->log2_ppc) * 2654435761U;
+    return (h ^ (h >> 16)) & (j->meta_cache_sets - 1U);
+}
+
+static void meta_cache_invalidate_block(struct dhara_journal *j,
+                                        dhara_block_t blk)
+{
+    if (!j->meta_cache_sets || !j->meta_cache_tags) {
+        return;
+    }
+
+    const uint32_t num_groups = 1U << (j->nand->log2_ppb - j->log2_ppc);
+    const dhara_page_t ppc_mask = (1U << j->log2_ppc) - 1U;
+    uint32_t g;
+
+    for (g = 0; g < num_groups; g++) {
+        const dhara_page_t cp = (blk << j->nand->log2_ppb) |
+                                (g << j->log2_ppc) | ppc_mask;
+        const uint32_t base = meta_cache_set_index(j, cp) * META_CACHE_WAYS;
+        uint32_t w;
+
+        for (w = 0; w < META_CACHE_WAYS; w++) {
+            if (j->meta_cache_tags[base + w] == cp) {
+                j->meta_cache_tags[base + w] = DHARA_PAGE_NONE;
+            }
+        }
+    }
+}
+
+static void meta_cache_insert(struct dhara_journal *j, dhara_page_t cp,
+                              const uint8_t *page_data)
+{
+    if (!j->meta_cache_sets || !j->meta_cache_tags || !j->meta_cache_pages) {
+        return;
+    }
+
+    const size_t page_bytes = 1U << j->nand->log2_page_size;
+    const uint32_t base = meta_cache_set_index(j, cp) * META_CACHE_WAYS;
+    uint32_t slot = base;
+    uint32_t w;
+    int found_empty = 0;
+
+    for (w = 0; w < META_CACHE_WAYS; w++) {
+        if (j->meta_cache_tags[base + w] == cp) {
+            slot = base + w;
+            found_empty = 1;
+            break;
+        }
+        if (!found_empty && (j->meta_cache_tags[base + w] == DHARA_PAGE_NONE)) {
+            slot = base + w;
+            found_empty = 1;
+        }
+    }
+
+    if (!found_empty) {
+        slot = base + (j->meta_cache_clock++ & (META_CACHE_WAYS - 1U));
+    }
+
+    j->meta_cache_tags[slot] = DHARA_PAGE_NONE;
+    memcpy(j->meta_cache_pages + ((size_t)slot * page_bytes), page_data, page_bytes);
+    j->meta_cache_tags[slot] = cp;
+}
+
 /* Set up an empty journal */
 static void reset_journal(struct dhara_journal *j)
 {
@@ -215,8 +298,38 @@ void dhara_journal_init(struct dhara_journal *j,
     j->nand = n;
     j->page_buf = page_buf;
     j->log2_ppc = choose_ppc(n->log2_page_size, n->log2_ppb);
+    j->meta_cache_tags = NULL;
+    j->meta_cache_pages = NULL;
+    j->meta_cache_sets = 0;
+    j->meta_cache_clock = 0;
 
     reset_journal(j);
+}
+
+void dhara_journal_set_meta_cache(struct dhara_journal *j,
+                                  dhara_page_t *tags,
+                                  uint8_t *pages,
+                                  uint32_t slot_count)
+{
+    if (!tags || !pages || (slot_count < META_CACHE_WAYS)) {
+        j->meta_cache_tags = NULL;
+        j->meta_cache_pages = NULL;
+        j->meta_cache_sets = 0;
+        j->meta_cache_clock = 0;
+        return;
+    }
+
+    uint32_t sets = 1U;
+    const uint32_t max_sets = slot_count / META_CACHE_WAYS;
+
+    while ((sets << 1) <= max_sets) {
+        sets <<= 1;
+    }
+
+    j->meta_cache_tags = tags;
+    j->meta_cache_pages = pages;
+    j->meta_cache_sets = sets;
+    meta_cache_invalidate_all(j);
 }
 
 /* Find the first checkpoint-containing block. If a block contains any
@@ -372,60 +485,23 @@ static int find_root(struct dhara_journal *j, dhara_page_t start,
     return -1;
 }
 
-static int find_head(struct dhara_journal *j, dhara_page_t start,
-                     dhara_error_t *err)
+static void find_head(struct dhara_journal *j, dhara_block_t last)
 {
-    j->head = next_upage(j, start);
+    /* Never resume programming into the last open block: an early power cut
+     * during PROGRAM_EXECUTE can leave sub-threshold partial charge in a page
+     * that still reads as 0xFF/ECC_OK, causing ECC failure when reprogrammed.
+     * Advancing head to the next block forces prepare_head() to erase it fresh. */
+    j->head = next_block(j->nand, last) << j->nand->log2_ppb;
     if (!j->head) {
         roll_stats(j);
     }
 
-    /* Starting from the last good checkpoint, find either:
-     *
-     *   (a) the next free user-page in the same block
-     *   (b) or, the first page of the next block
-     *
-     * The block we end up on might be bad, but that's ok -- we'll
-     * skip it when we go to prepare the next write.
-     */
-    for (;;) {
-        /* How many free pages trail this checkpoint group? */
-        const unsigned int ppc = 1 << j->log2_ppc;
-        unsigned int n = 0;
-        dhara_page_t first = j->head & ~(dhara_page_t)(ppc - 1);
-
-        while (n < ppc &&
-                dhara_nand_is_free(j->nand, first + ppc - n - 1)) {
-            n++;
-        }
-
-        /* If we have some, then we've found our next free
-         * userpage.
-         */
-        if (n > 1) {
-            j->head = first + ppc - n;
-            break;
-        }
-
-        /* Skip to the next checkpoint group */
-        j->head = first + ppc;
-        if (j->head >= (j->nand->num_blocks << j->nand->log2_ppb)) {
-            j->head = 0;
-            roll_stats(j);
-        }
-
-        /* If we hit the end of the block, we're done */
-        if (is_aligned(j->head, j->nand->log2_ppb)) {
-            /* Make sure we don't chase over the tail */
-            if (align_eq(j->head, j->tail, j->nand->log2_ppb))
-                j->tail = next_block(j->nand,
-                                     j->tail >> j->nand->log2_ppb) <<
-                          j->nand->log2_ppb;
-            break;
-        }
+    /* Make sure we don't chase over the tail */
+    if (align_eq(j->head, j->tail, j->nand->log2_ppb)) {
+        j->tail = next_block(j->nand,
+                             j->tail >> j->nand->log2_ppb) <<
+                  j->nand->log2_ppb;
     }
-
-    return 0;
 }
 
 int dhara_journal_resume(struct dhara_journal *j, dhara_error_t *err)
@@ -460,16 +536,14 @@ int dhara_journal_resume(struct dhara_journal *j, dhara_error_t *err)
     j->bb_last = hdr_get_bb_last(j->page_buf);
     hdr_clear_user(j->page_buf, j->nand->log2_page_size);
 
-    /* Perform another linear scan to find the next free user page */
-    if (find_head(j, last_group, err) < 0) {
-        reset_journal(j);
-        return -1;
-    }
+    /* Advance head past the last open block so torn pages are never reprogrammed */
+    find_head(j, last);
 
     j->flags = 0;
     j->tail_sync = j->tail;
 
     clear_recovery(j);
+    meta_cache_invalidate_all(j);
     return 0;
 }
 
@@ -534,8 +608,46 @@ int dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p,
                                offset, DHARA_META_SIZE,
                                buf, err);
 
-    /* General case: fetch from metadata page for checkpoint group */
-    return dhara_nand_read(j->nand, p | ppc_mask,
+    /* General case: fetch from checkpoint metapage cache or flash. */
+    const dhara_page_t cp = p | ppc_mask;
+
+    if (j->meta_cache_sets && j->meta_cache_tags && j->meta_cache_pages) {
+        const size_t page_bytes = 1U << j->nand->log2_page_size;
+        const uint32_t base = meta_cache_set_index(j, cp) * META_CACHE_WAYS;
+        uint32_t victim = base;
+        uint32_t w;
+        int found_empty = 0;
+
+        for (w = 0; w < META_CACHE_WAYS; w++) {
+            const dhara_page_t tag = j->meta_cache_tags[base + w];
+
+            if (tag == cp) {
+                memcpy(buf, j->meta_cache_pages + ((size_t)(base + w) * page_bytes) + offset,
+                       DHARA_META_SIZE);
+                return 0;
+            }
+            if (!found_empty && (tag == DHARA_PAGE_NONE)) {
+                victim = base + w;
+                found_empty = 1;
+            }
+        }
+
+        if (!found_empty) {
+            victim = base + (j->meta_cache_clock++ & (META_CACHE_WAYS - 1U));
+        }
+
+        uint8_t *dst_page = j->meta_cache_pages + ((size_t)victim * page_bytes);
+
+        j->meta_cache_tags[victim] = DHARA_PAGE_NONE;
+        if (dhara_nand_read(j->nand, cp, 0, page_bytes, dst_page, err) < 0) {
+            return -1;
+        }
+        j->meta_cache_tags[victim] = cp;
+        memcpy(buf, dst_page + offset, DHARA_META_SIZE);
+        return 0;
+    }
+
+    return dhara_nand_read(j->nand, cp,
                            offset, DHARA_META_SIZE,
                            buf, err);
 }
@@ -616,6 +728,7 @@ void dhara_journal_clear(struct dhara_journal *j)
     j->flags |= DHARA_JOURNAL_F_DIRTY;
 
     hdr_clear_user(j->page_buf, j->nand->log2_page_size);
+    meta_cache_invalidate_all(j);
 }
 
 static int skip_block(struct dhara_journal *j, dhara_error_t *err)
@@ -661,6 +774,7 @@ static int prepare_head(struct dhara_journal *j, dhara_error_t *err)
         const dhara_block_t blk = j->head >> j->nand->log2_ppb;
 
         if (!dhara_nand_is_bad(j->nand, blk)) {
+            meta_cache_invalidate_block(j, blk);
             return dhara_nand_erase(j->nand, blk, err);
         }
 
@@ -845,23 +959,32 @@ static int push_meta(struct dhara_journal *j, const uint8_t *meta,
     hdr_set_bb_current(j->page_buf, j->bb_current);
     hdr_set_bb_last(j->page_buf, j->bb_last);
 
-    for (i = 0; dhara_nand_prog(j->nand, j->head + 1, j->page_buf,
-                                &my_err) < 0; i++) {
-        /* The user page at the head is already programmed, so a
-         * transient failure (E_NONE) can't be returned: the caller
-         * would program that page again. Retry the untouched
-         * checkpoint page, then relocate as for a bad block.
-         */
-        if ((my_err == DHARA_E_NONE) && (i + 1 < DHARA_MAX_RETRIES)) {
-            continue;
+    /* The user page at j->head is already programmed: never leave
+     * j->head there, or the next enqueue programs it twice.
+     *
+     * Only DHARA_E_BAD_BLOCK means the page may have been touched
+     * (spi_nand_flash dhara_glue.c contract), so retry other errors in
+     * place. If retries run out, retire the block: lost capacity is
+     * better than corrupted data.
+     */
+    for (i = 0; i < DHARA_MAX_RETRIES; i++) {
+        if (!dhara_nand_prog(j->nand, j->head + 1, j->page_buf,
+                             &my_err)) {
+            break;
         }
 
-        return recover_from(j, (my_err == DHARA_E_NONE) ?
-                            DHARA_E_BAD_BLOCK : my_err, err);
+        if (my_err == DHARA_E_BAD_BLOCK) {
+            return recover_from(j, my_err, err);
+        }
+    }
+
+    if (i == DHARA_MAX_RETRIES) {
+        return recover_from(j, DHARA_E_BAD_BLOCK, err);
     }
 
     j->flags &= ~DHARA_JOURNAL_F_DIRTY;
 
+    meta_cache_insert(j, old_head + 1, j->page_buf);
     j->root = old_head;
     j->head = next_upage(j, j->head);
 

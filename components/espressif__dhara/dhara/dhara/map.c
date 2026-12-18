@@ -66,6 +66,79 @@ static inline void meta_set_alt(uint8_t *meta, int level, dhara_page_t alt)
  * Public interface
  */
 
+static void l2p_fill(struct dhara_map *m, dhara_page_t val)
+{
+    if (!m->l2p) {
+        return;
+    }
+
+    if (m->l2p_entry_bytes == 2U) {
+        uint16_t *t = (uint16_t *)m->l2p;
+        const uint16_t v16 = (val == DHARA_PAGE_NONE) ? 0xFFFFU :
+                             ((val == DHARA_L2P_UNKNOWN || val >= 0xFFFFU) ?
+                              m->l2p16_unknown : (uint16_t)val);
+
+        if (v16 == 0xFFFFU) {
+            memset(t, 0xFF, (size_t)m->l2p_cap * sizeof(uint16_t));
+            return;
+        }
+        for (dhara_sector_t i = 0; i < m->l2p_cap; i++) {
+            t[i] = v16;
+        }
+        return;
+    }
+
+    dhara_page_t *t = (dhara_page_t *)m->l2p;
+    for (dhara_sector_t i = 0; i < m->l2p_cap; i++) {
+        t[i] = val;
+    }
+}
+
+static inline dhara_page_t l2p_get(const struct dhara_map *m, dhara_sector_t s)
+{
+    if (!m->l2p || (s >= m->l2p_cap) || dhara_journal_in_recovery(&m->journal)) {
+        return DHARA_L2P_UNKNOWN;
+    }
+
+    if (m->l2p_entry_bytes == 2U) {
+        const uint16_t v = ((const uint16_t *)m->l2p)[s];
+
+        if (v == 0xFFFFU) {
+            return DHARA_PAGE_NONE;
+        }
+        if (v == m->l2p16_unknown) {
+            return DHARA_L2P_UNKNOWN;
+        }
+        return (dhara_page_t)v;
+    }
+
+    return ((const dhara_page_t *)m->l2p)[s];
+}
+
+static inline void l2p_set(struct dhara_map *m, dhara_sector_t s,
+                           dhara_page_t p)
+{
+    if (!m->l2p || (s >= m->l2p_cap) || dhara_journal_in_recovery(&m->journal)) {
+        return;
+    }
+
+    if (m->l2p_entry_bytes == 2U) {
+        uint16_t *t = (uint16_t *)m->l2p;
+
+        if (p == DHARA_PAGE_NONE) {
+            t[s] = 0xFFFFU;
+        } else if ((p == DHARA_L2P_UNKNOWN) || (p >= 0xFFFFU) ||
+                   ((uint16_t)p == m->l2p16_unknown)) {
+            t[s] = m->l2p16_unknown;
+        } else {
+            t[s] = (uint16_t)p;
+        }
+        return;
+    }
+
+    ((dhara_page_t *)m->l2p)[s] = p;
+}
+
 void dhara_map_init(struct dhara_map *m, const struct dhara_nand *n,
                     uint8_t *page_buf, uint8_t gc_ratio)
 {
@@ -76,6 +149,10 @@ void dhara_map_init(struct dhara_map *m, const struct dhara_nand *n,
     dhara_journal_init(&m->journal, n, page_buf);
     m->gc_ratio = gc_ratio;
     m->recovery_paused = 0;
+    m->l2p = NULL;
+    m->l2p_cap = 0;
+    m->l2p16_unknown = 0;
+    m->l2p_entry_bytes = 0;
 
 #if CONFIG_DHARA_MAP_PATH_CACHE
     m->prev_target = DHARA_SECTOR_NONE;
@@ -83,14 +160,54 @@ void dhara_map_init(struct dhara_map *m, const struct dhara_nand *n,
 #endif /* CONFIG_DHARA_MAP_PATH_CACHE */
 }
 
+void dhara_map_set_l2p_cache(struct dhara_map *m,
+                             void *l2p,
+                             dhara_sector_t capacity,
+                             uint8_t entry_bytes)
+{
+    if (!l2p || !capacity || ((entry_bytes != 2U) && (entry_bytes != 4U))) {
+        m->l2p = NULL;
+        m->l2p_cap = 0;
+        m->l2p16_unknown = 0;
+        m->l2p_entry_bytes = 0;
+        return;
+    }
+
+    if (entry_bytes == 2U) {
+        const struct dhara_nand *n = m->journal.nand;
+        const uint32_t total_pages = (uint32_t)n->num_blocks << n->log2_ppb;
+        const uint8_t log2_ppc = m->journal.log2_ppc;
+
+        /* 2B entries reserve 0xFFFF (UNMAPPED) and the prior checkpoint page
+         * (UNKNOWN), neither of which can ever hold user sector data. */
+        if ((total_pages > 65536U) || (log2_ppc < 1U) || (log2_ppc > 15U)) {
+            m->l2p = NULL;
+            m->l2p_cap = 0;
+            m->l2p16_unknown = 0;
+            m->l2p_entry_bytes = 0;
+            return;
+        }
+        m->l2p16_unknown = (uint16_t)(0xFFFFU - (1U << log2_ppc));
+    } else {
+        m->l2p16_unknown = 0;
+    }
+
+    m->l2p = l2p;
+    m->l2p_cap = capacity;
+    m->l2p_entry_bytes = entry_bytes;
+    l2p_fill(m, m->count ? DHARA_L2P_UNKNOWN : DHARA_PAGE_NONE);
+}
+
 int dhara_map_resume(struct dhara_map *m, dhara_error_t *err)
 {
     if (dhara_journal_resume(&m->journal, err) < 0) {
         m->count = 0;
+        l2p_fill(m, DHARA_PAGE_NONE);
         return -1;
     }
 
     m->count = ck_get_count(dhara_journal_cookie(&m->journal));
+    l2p_fill(m, m->count ? DHARA_L2P_UNKNOWN : DHARA_PAGE_NONE);
 
 #if CONFIG_DHARA_MAP_PATH_CACHE
     m->prev_target = DHARA_SECTOR_NONE;
@@ -110,6 +227,7 @@ void dhara_map_clear(struct dhara_map *m)
         m->prev_root   = DHARA_PAGE_NONE;
 #endif /* CONFIG_DHARA_MAP_PATH_CACHE */
     }
+    l2p_fill(m, DHARA_PAGE_NONE);
 }
 
 dhara_sector_t dhara_map_capacity(const struct dhara_map *m)
@@ -270,7 +388,35 @@ not_found:
 int dhara_map_find(struct dhara_map *m, dhara_sector_t target,
                    dhara_page_t *loc, dhara_error_t *err)
 {
-    return trace_path(m, target, loc, NULL, err);
+    dhara_error_t my_err;
+    dhara_page_t found;
+
+    const dhara_page_t cached = l2p_get(m, target);
+
+    if (cached == DHARA_PAGE_NONE) {
+        dhara_set_error(err, DHARA_E_NOT_FOUND);
+        return -1;
+    }
+    if (cached != DHARA_L2P_UNKNOWN) {
+        if (loc) {
+            *loc = cached;
+        }
+        return 0;
+    }
+
+    if (trace_path(m, target, &found, NULL, &my_err) < 0) {
+        if (my_err == DHARA_E_NOT_FOUND) {
+            l2p_set(m, target, DHARA_PAGE_NONE);
+        }
+        dhara_set_error(err, my_err);
+        return -1;
+    }
+
+    l2p_set(m, target, found);
+    if (loc) {
+        *loc = found;
+    }
+    return 0;
 }
 
 int dhara_map_read(struct dhara_map *m, dhara_sector_t s,
@@ -305,7 +451,13 @@ static int raw_gc(struct dhara_map *m, dhara_page_t src,
     dhara_error_t my_err;
     uint8_t meta[DHARA_META_SIZE];
 
-    if (dhara_journal_read_meta(&m->journal, src, meta, err) < 0) {
+    if (dhara_journal_read_meta(&m->journal, src, meta, &my_err) < 0) {
+        /* Skip unreadable checkpoint groups (e.g. an uncommitted torn checkpoint
+         * from a power cut) during normal GC/sync so the journal tail never wedges. */
+        if ((my_err == DHARA_E_ECC) && !dhara_journal_in_recovery(&m->journal)) {
+            return 0;
+        }
+        dhara_set_error(err, my_err);
         return -1;
     }
 
@@ -315,11 +467,19 @@ static int raw_gc(struct dhara_map *m, dhara_page_t src,
         return 0;
     }
 
+    /* Fast skip when L2P already knows src is obsolete. */
+    const dhara_page_t cached = l2p_get(m, target);
+
+    if ((cached != DHARA_L2P_UNKNOWN) && (cached != src)) {
+        return 0;
+    }
+
     /* Find out where the sector once represented by this page
      * currently resides (if anywhere).
      */
     if (trace_path(m, target, &current, meta, &my_err) < 0) {
         if (my_err == DHARA_E_NOT_FOUND) {
+            l2p_set(m, target, DHARA_PAGE_NONE);
             return 0;
         }
 
@@ -331,6 +491,7 @@ static int raw_gc(struct dhara_map *m, dhara_page_t src,
      * do nothing.
      */
     if (current != src) {
+        l2p_set(m, target, current);
         return 0;
     }
 
@@ -340,6 +501,7 @@ static int raw_gc(struct dhara_map *m, dhara_page_t src,
         return -1;
     }
 
+    l2p_set(m, target, dhara_journal_root(&m->journal));
     return 0;
 }
 
@@ -358,7 +520,16 @@ static int pad_queue(struct dhara_map *m, dhara_error_t *err)
         return -1;
     }
 
-    return dhara_journal_copy(&m->journal, p, root_meta, err);
+    if (dhara_journal_copy(&m->journal, p, root_meta, err) < 0) {
+        return -1;
+    }
+
+    const dhara_sector_t root_id = meta_get_id(root_meta);
+
+    if (root_id != DHARA_SECTOR_NONE) {
+        l2p_set(m, root_id, dhara_journal_root(&m->journal));
+    }
+    return 0;
 }
 
 /* Attempt to recover the journal */
@@ -372,6 +543,8 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
         return -1;
     }
 
+    /* Drop cached L2P during recovery; rebuild lazily afterwards. */
+    l2p_fill(m, DHARA_L2P_UNKNOWN);
     m->recovery_paused = 0;
     while (dhara_journal_in_recovery(&m->journal)) {
         dhara_page_t p = dhara_journal_next_recoverable(&m->journal);
@@ -406,6 +579,7 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
                 return -1;
             }
 
+            l2p_fill(m, DHARA_L2P_UNKNOWN);
             restart_count++;
         }
     }
@@ -495,12 +669,17 @@ int dhara_map_write(struct dhara_map *m, dhara_sector_t dst,
         }
     }
 
+    l2p_set(m, dst, dhara_journal_root(&m->journal));
     return 0;
 }
 
 int dhara_map_copy_page(struct dhara_map *m, dhara_page_t src,
                         dhara_sector_t dst, dhara_error_t *err)
 {
+    if (resume_recovery(m, err) < 0) {
+        return -1;
+    }
+
     for (;;) {
         uint8_t meta[DHARA_META_SIZE];
         dhara_error_t my_err;
@@ -521,6 +700,7 @@ int dhara_map_copy_page(struct dhara_map *m, dhara_page_t src,
         }
     }
 
+    l2p_set(m, dst, dhara_journal_root(&m->journal));
     return 0;
 }
 
@@ -561,6 +741,7 @@ static int try_delete(struct dhara_map *m, dhara_sector_t s,
 
     if (trace_path(m, s, NULL, meta, &my_err) < 0) {
         if (my_err == DHARA_E_NOT_FOUND) {
+            l2p_set(m, s, DHARA_PAGE_NONE);
             return 0;
         }
 
@@ -583,6 +764,7 @@ static int try_delete(struct dhara_map *m, dhara_sector_t s,
     if (level < 0) {
         m->count = 0;
         dhara_journal_clear(&m->journal);
+        l2p_fill(m, DHARA_PAGE_NONE);
         return 0;
     }
 
@@ -593,7 +775,9 @@ static int try_delete(struct dhara_map *m, dhara_sector_t s,
         return -1;
     }
 
-    meta_set_id(meta, meta_get_id(alt_meta));
+    const dhara_sector_t cousin_id = meta_get_id(alt_meta);
+
+    meta_set_id(meta, cousin_id);
 
     meta_set_alt(meta, level, DHARA_PAGE_NONE);
     for (i = level + 1; i < DHARA_RADIX_DEPTH; i++) {
@@ -608,6 +792,10 @@ static int try_delete(struct dhara_map *m, dhara_sector_t s,
     }
 
     m->count--;
+    l2p_set(m, s, DHARA_PAGE_NONE);
+    if (cousin_id != DHARA_SECTOR_NONE) {
+        l2p_set(m, cousin_id, dhara_journal_root(&m->journal));
+    }
     return 0;
 }
 
@@ -698,6 +886,126 @@ int dhara_map_gc(struct dhara_map *m, dhara_error_t *err)
         }
 
         if (try_recover(m, my_err, err) < 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+static int journal_page_in_range(const struct dhara_journal *j, dhara_page_t p)
+{
+    if (j->tail == j->head) {
+        return 0;
+    }
+    if (j->tail < j->head) {
+        return (p >= j->tail) && (p < j->head);
+    }
+    return (p >= j->tail) || (p < j->head);
+}
+
+static int relocate_page_if_live(struct dhara_map *m, dhara_sector_t id,
+                                 dhara_page_t q, dhara_error_t *err)
+{
+    for (;;) {
+        dhara_page_t current;
+        dhara_error_t my_err;
+        uint8_t meta[DHARA_META_SIZE];
+
+        if (auto_gc(m, err) < 0) {
+            return -1;
+        }
+
+        if (trace_path(m, id, &current, meta, &my_err) < 0) {
+            if (my_err == DHARA_E_NOT_FOUND) {
+                l2p_set(m, id, DHARA_PAGE_NONE);
+                return 0;
+            }
+            dhara_set_error(err, my_err);
+            return -1;
+        }
+
+        if (current != q) {
+            l2p_set(m, id, current);
+            return 0;
+        }
+
+        ck_set_count(dhara_journal_cookie(&m->journal), m->count);
+        if (!dhara_journal_copy(&m->journal, q, meta, &my_err)) {
+            l2p_set(m, id, dhara_journal_root(&m->journal));
+            return 0;
+        }
+
+        if (try_recover(m, my_err, err) < 0) {
+            return -1;
+        }
+    }
+}
+
+int dhara_map_refresh_block(struct dhara_map *m, dhara_block_t b,
+                            dhara_error_t *err)
+{
+    const struct dhara_nand *n = m->journal.nand;
+    const dhara_page_t ppb = (dhara_page_t)1U << n->log2_ppb;
+    const dhara_page_t start = b << n->log2_ppb;
+    const dhara_page_t cp_mask = ((dhara_page_t)1U << m->journal.log2_ppc) - 1U;
+    dhara_page_t end = start + ppb;
+
+    if (b >= n->num_blocks) {
+        dhara_set_error(err, DHARA_E_NONE);
+        return -1;
+    }
+
+    if (resume_recovery(m, err) < 0) {
+        return -1;
+    }
+
+    if (!m->count || dhara_nand_is_bad(n, b)) {
+        return 0;
+    }
+
+    /* Snapshot the current head limit if refreshing the active open block. */
+    if ((m->journal.head >> n->log2_ppb) == b) {
+        end = m->journal.head;
+    }
+
+    for (dhara_page_t q = start; q < end; q++) {
+        uint8_t meta[DHARA_META_SIZE];
+        dhara_sector_t id;
+        dhara_page_t current;
+        dhara_error_t my_err;
+
+        if (((q & cp_mask) == cp_mask) || !journal_page_in_range(&m->journal, q)) {
+            continue;
+        }
+
+        if (dhara_journal_read_meta(&m->journal, q, meta, &my_err) < 0) {
+            /* Skip unreadable checkpoint groups so remaining good pages can still be rescued. */
+            if (my_err == DHARA_E_ECC) {
+                continue;
+            }
+            dhara_set_error(err, my_err);
+            return -1;
+        }
+
+        id = meta_get_id(meta);
+        if (id == DHARA_SECTOR_NONE) {
+            continue;
+        }
+
+        if (dhara_map_find(m, id, &current, &my_err) < 0) {
+            if (my_err == DHARA_E_NOT_FOUND) {
+                continue;
+            }
+            dhara_set_error(err, my_err);
+            return -1;
+        }
+
+        if (current != q) {
+            continue;
+        }
+
+        if (relocate_page_if_live(m, id, q, err) < 0) {
             return -1;
         }
     }
