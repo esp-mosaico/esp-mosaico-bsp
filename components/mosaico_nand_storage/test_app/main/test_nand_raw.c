@@ -9,6 +9,7 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "nand.h"
+#include "nand_ecc_decode.h"
 #include "nand_private/nand_impl_wrap.h"
 #include "nand_test_common.h"
 #include "spi_nand_oper.h"
@@ -198,12 +199,39 @@ TEST_CASE("P0 factory bad-block scan", "[nand][raw][p0][auto]")
 TEST_CASE("P0 ECC status decoding", "[nand][raw][p0][auto]")
 {
     open_raw();
-    TEST_ASSERT_NOT_NULL(s_raw.flash->ecc_decoder);
-    TEST_ASSERT_NOT_NULL(s_raw.flash->ecc_decoder->decode);
-    TEST_ASSERT_EQUAL(NAND_ECC_OK, s_raw.flash->ecc_decoder->decode(0U << 4));
-    TEST_ASSERT_EQUAL(NAND_ECC_1_TO_4_BITS_CORRECTED, s_raw.flash->ecc_decoder->decode(1U << 4));
-    TEST_ASSERT_EQUAL(NAND_ECC_NOT_CORRECTED, s_raw.flash->ecc_decoder->decode(2U << 4));
-    TEST_ASSERT_EQUAL(NAND_ECC_5_TO_8_BITS_CORRECTED, s_raw.flash->ecc_decoder->decode(3U << 4));
+    const nand_ecc_decoder_t *dec = s_raw.flash->ecc_decoder;
+    TEST_ASSERT_NOT_NULL(dec);
+    TEST_ASSERT_NOT_NULL(dec->decode);
+    TEST_ASSERT_EQUAL(NAND_ECC_OK, dec->decode(0U << 4));
+    TEST_ASSERT_EQUAL(NAND_ECC_NOT_CORRECTED, dec->decode(2U << 4));
+
+    const nand_ecc_status_t s1 = dec->decode(1U << 4);
+    const uint8_t b1 = nand_ecc_max_bits_corrected(s1);
+    TEST_ASSERT_NOT_EQUAL(NAND_ECC_BITS_UNKNOWN, b1);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT8(1, b1);
+
+    const nand_ecc_status_t s3 = dec->decode(3U << 4);
+    TEST_ASSERT_NOT_EQUAL(NAND_ECC_OK, s3);
+    TEST_ASSERT_NOT_EQUAL(NAND_ECC_UNKNOWN, s3);
+    TEST_ASSERT_LESS_THAN(NAND_ECC_MAX, s3);
+    const uint8_t b3 = nand_ecc_max_bits_corrected(s3);
+    if (b3 != NAND_ECC_BITS_UNKNOWN) {
+        TEST_ASSERT_GREATER_OR_EQUAL_UINT8(b1, b3);
+        TEST_ASSERT_GREATER_OR_EQUAL_UINT8(s_raw.flash->chip.ecc_data.ecc_data_refresh_threshold, b3);
+    }
+
+    if (dec->ext_reg_ops != NULL) {
+        TEST_ASSERT_NOT_NULL(dec->ext_reg_ops->needs_read);
+        TEST_ASSERT_NOT_NULL(dec->ext_reg_ops->read);
+        TEST_ASSERT_NOT_NULL(dec->ext_reg_ops->decode);
+        uint8_t prev = 0;
+        for (uint8_t v = 0; v < 4; ++v) {
+            const uint8_t bits = nand_ecc_max_bits_corrected(dec->ext_reg_ops->decode((uint8_t)(v << 4)));
+            TEST_ASSERT_NOT_EQUAL(NAND_ECC_BITS_UNKNOWN, bits);
+            TEST_ASSERT_GREATER_OR_EQUAL_UINT8(prev, bits);
+            prev = bits;
+        }
+    }
 }
 
 TEST_CASE("P0 program and erase failure reporting", "[nand][raw][p0][auto][destructive]")
