@@ -116,6 +116,12 @@ struct dhara_journal {
     dhara_page_t            recover_next;
     dhara_page_t            recover_root;
     dhara_page_t            recover_meta;
+
+    /* Optional 4-way set-associative cache of checkpoint pages (injected by caller). */
+    dhara_page_t            *meta_cache_tags;
+    uint8_t                 *meta_cache_pages;
+    uint32_t                meta_cache_sets;
+    uint32_t                meta_cache_clock;
 };
 
 /* Initialize a journal. You must supply a pointer to a NAND chip
@@ -260,5 +266,13 @@ dhara_page_t dhara_journal_next_recoverable(struct dhara_journal *j);
  */
 void dhara_journal_retry_recoverable(struct dhara_journal *j,
                                      dhara_page_t p);
+
+/* Attach an optional 4-way set-associative checkpoint page cache.
+ * slot_count is rounded down to 4 * power_of_2; pass NULL or <4 to disable.
+ */
+void dhara_journal_set_meta_cache(struct dhara_journal *j,
+                                  dhara_page_t *tags,
+                                  uint8_t *pages,
+                                  uint32_t slot_count);
 
 #endif

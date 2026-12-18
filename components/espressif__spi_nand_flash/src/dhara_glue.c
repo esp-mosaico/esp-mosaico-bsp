@@ -7,12 +7,16 @@
  */
 
 #include <string.h>
+#include <inttypes.h>
 #include <sys/lock.h>
 #include "dhara/nand.h"
 #include "dhara/map.h"
 #include "dhara/error.h"
 #include "esp_check.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "sdkconfig.h"
 #ifndef CONFIG_IDF_TARGET_LINUX
 #include "spi_nand_oper.h"
 #endif
@@ -24,6 +28,8 @@
 #include "esp_nand_blockdev.h"
 #endif
 
+static const char *TAG = "dhara_glue";
+
 typedef struct {
     struct dhara_nand dhara_nand;
     struct dhara_map dhara_map;
@@ -31,7 +37,53 @@ typedef struct {
     esp_blockdev_handle_t bdl_handle;
 #endif
     spi_nand_flash_device_t *parent_handle;
+    void *l2p_cache;
+    dhara_page_t *meta_cache_tags;
+    uint8_t *meta_cache_pages;
+    uint32_t meta_cache_slots;
+    uint8_t l2p_entry_bytes;
+    dhara_block_t refresh_block;
+    bool refresh_pending;
+    bool refreshing;
 } spi_nand_flash_dhara_priv_data_t;
+
+static void dhara_maybe_refresh_block(spi_nand_flash_device_t *handle,
+                                      spi_nand_flash_dhara_priv_data_t *priv)
+{
+    if (!priv->refresh_pending || priv->refreshing) {
+        return;
+    }
+
+    const dhara_block_t block = priv->refresh_block;
+    const nand_ecc_status_t saved_ecc = handle->chip.ecc_data.ecc_corrected_bits_status;
+    dhara_error_t refresh_err = DHARA_E_NONE;
+
+    priv->refresh_pending = false;
+    priv->refreshing = true;
+    /* Best-effort scrub: never fail an already-succeeded read or write if relocation errs. */
+    if (dhara_map_refresh_block(&priv->dhara_map, block, &refresh_err) < 0) {
+        ESP_LOGW(TAG, "ECC refresh skipped for block %u (err=%d)",
+                 (unsigned)block, (int)refresh_err);
+    }
+    handle->chip.ecc_data.ecc_corrected_bits_status = saved_ecc;
+    priv->refreshing = false;
+}
+
+static void attach_dhara_caches(spi_nand_flash_device_t *handle, spi_nand_flash_dhara_priv_data_t *priv)
+{
+#if defined(CONFIG_DHARA_JOURNAL_META_CACHE_PAGES) && CONFIG_DHARA_JOURNAL_META_CACHE_PAGES >= 4
+    if (priv->meta_cache_tags && priv->meta_cache_pages && priv->meta_cache_slots) {
+        dhara_journal_set_meta_cache(&priv->dhara_map.journal, priv->meta_cache_tags,
+                                     priv->meta_cache_pages, priv->meta_cache_slots);
+    }
+#endif
+#if CONFIG_DHARA_MAP_L2P_CACHE
+    if (priv->l2p_cache && priv->l2p_entry_bytes) {
+        const dhara_sector_t total_pages = (dhara_sector_t)handle->chip.num_blocks << handle->chip.log2_ppb;
+        dhara_map_set_l2p_cache(&priv->dhara_map, priv->l2p_cache, total_pages, priv->l2p_entry_bytes);
+    }
+#endif
+}
 
 static esp_err_t dhara_init(spi_nand_flash_device_t *handle, void *bdl_handle)
 {
@@ -52,8 +104,43 @@ static esp_err_t dhara_init(spi_nand_flash_device_t *handle, void *bdl_handle)
     dhara_priv_data->dhara_nand.num_blocks = handle->chip.num_blocks;
 
     dhara_map_init(&dhara_priv_data->dhara_map, &dhara_priv_data->dhara_nand, handle->work_buffer, handle->config.gc_factor);
+
+#if defined(CONFIG_DHARA_JOURNAL_META_CACHE_PAGES) && CONFIG_DHARA_JOURNAL_META_CACHE_PAGES >= 4
+    uint32_t sets = 1U;
+    const uint32_t max_sets = CONFIG_DHARA_JOURNAL_META_CACHE_PAGES / 4U;
+    while ((sets << 1) <= max_sets) sets <<= 1;
+    const uint32_t slots = sets * 4U;
+    dhara_priv_data->meta_cache_tags = heap_caps_malloc(slots * sizeof(dhara_page_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    dhara_priv_data->meta_cache_pages = heap_caps_malloc((size_t)slots * handle->chip.page_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (dhara_priv_data->meta_cache_tags && dhara_priv_data->meta_cache_pages) {
+        dhara_priv_data->meta_cache_slots = slots;
+        dhara_journal_set_meta_cache(&dhara_priv_data->dhara_map.journal,
+                                     dhara_priv_data->meta_cache_tags,
+                                     dhara_priv_data->meta_cache_pages, slots);
+    } else {
+        free(dhara_priv_data->meta_cache_tags);
+        dhara_priv_data->meta_cache_tags = NULL;
+        free(dhara_priv_data->meta_cache_pages);
+        dhara_priv_data->meta_cache_pages = NULL;
+        ESP_LOGW(TAG, "Dhara metapage cache PSRAM alloc failed; continuing uncached");
+    }
+#endif
+
     dhara_error_t ignored;
     dhara_map_resume(&dhara_priv_data->dhara_map, &ignored);
+
+#if CONFIG_DHARA_MAP_L2P_CACHE
+    const uint32_t total_pages = (uint32_t)handle->chip.num_blocks << handle->chip.log2_ppb;
+    const uint8_t entry_bytes = (total_pages <= 65536U) ? 2U : 4U;
+    dhara_priv_data->l2p_cache = heap_caps_malloc((size_t)total_pages * entry_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (dhara_priv_data->l2p_cache) {
+        dhara_priv_data->l2p_entry_bytes = entry_bytes;
+        dhara_map_set_l2p_cache(&dhara_priv_data->dhara_map, dhara_priv_data->l2p_cache,
+                                (dhara_sector_t)total_pages, entry_bytes);
+    } else {
+        ESP_LOGW(TAG, "Dhara L2P cache PSRAM alloc failed; continuing uncached");
+    }
+#endif
 
     return ESP_OK;
 }
@@ -61,8 +148,11 @@ static esp_err_t dhara_init(spi_nand_flash_device_t *handle, void *bdl_handle)
 static esp_err_t dhara_deinit(spi_nand_flash_device_t *handle)
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = (spi_nand_flash_dhara_priv_data_t *)handle->ops_priv_data;
-    // clear dhara map
+    // clear dhara map and keep attached caches valid
     dhara_map_init(&dhara_priv_data->dhara_map, &dhara_priv_data->dhara_nand, handle->work_buffer, handle->config.gc_factor);
+    attach_dhara_caches(handle, dhara_priv_data);
+    dhara_priv_data->refresh_pending = false;
+    dhara_priv_data->refreshing = false;
     dhara_map_clear(&dhara_priv_data->dhara_map);
     return ESP_OK;
 }
@@ -71,10 +161,16 @@ static esp_err_t dhara_read(spi_nand_flash_device_t *handle, uint8_t *buffer, dh
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = (spi_nand_flash_dhara_priv_data_t *)handle->ops_priv_data;
     dhara_error_t err;
-    if (dhara_map_read(&dhara_priv_data->dhara_map, sector_id, handle->read_buffer, &err)) {
+    /* spi_nand_read() handles DMA alignment/bouncing directly into caller buffer. */
+    if (dhara_map_read(&dhara_priv_data->dhara_map, sector_id, buffer, &err)) {
+        dhara_priv_data->refresh_pending = false;
         return ESP_ERR_FLASH_BASE + err;
     }
-    memcpy(buffer, handle->read_buffer, handle->chip.page_size);
+    if (handle->allow_read_refresh) {
+        dhara_maybe_refresh_block(handle, dhara_priv_data);
+    } else {
+        dhara_priv_data->refresh_pending = false;
+    }
     return ESP_OK;
 }
 
@@ -83,8 +179,10 @@ static esp_err_t dhara_write(spi_nand_flash_device_t *handle, const uint8_t *buf
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = (spi_nand_flash_dhara_priv_data_t *)handle->ops_priv_data;
     dhara_error_t err;
     if (dhara_map_write(&dhara_priv_data->dhara_map, sector_id, buffer, &err)) {
+        dhara_priv_data->refresh_pending = false;
         return ESP_ERR_FLASH_BASE + err;
     }
+    dhara_maybe_refresh_block(handle, dhara_priv_data);
     return ESP_OK;
 }
 
@@ -170,7 +268,17 @@ esp_err_t nand_wl_attach_ops(spi_nand_flash_device_t *handle)
 
 esp_err_t nand_wl_detach_ops(spi_nand_flash_device_t *handle)
 {
-    free(handle->ops_priv_data);
+    spi_nand_flash_dhara_priv_data_t *dhara_priv_data = (spi_nand_flash_dhara_priv_data_t *)handle->ops_priv_data;
+    if (dhara_priv_data) {
+        free(dhara_priv_data->l2p_cache);
+        dhara_priv_data->l2p_cache = NULL;
+        free(dhara_priv_data->meta_cache_tags);
+        dhara_priv_data->meta_cache_tags = NULL;
+        free(dhara_priv_data->meta_cache_pages);
+        dhara_priv_data->meta_cache_pages = NULL;
+        free(dhara_priv_data);
+        handle->ops_priv_data = NULL;
+    }
     handle->ops = NULL;
     return ESP_OK;
 }
@@ -184,23 +292,37 @@ int dhara_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, s
                     uint8_t *data, dhara_error_t *err)
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = __containerof(n, spi_nand_flash_dhara_priv_data_t, dhara_nand);
-    spi_nand_flash_device_t *dev_handle = NULL;
+    spi_nand_flash_device_t *dev_handle = dhara_priv_data->parent_handle;
     esp_err_t ret = ESP_OK;
 #ifdef CONFIG_NAND_FLASH_ENABLE_BDL
     assert(dhara_priv_data->bdl_handle != NULL);
     esp_blockdev_handle_t bdl_handle = dhara_priv_data->bdl_handle;
-    dev_handle = (spi_nand_flash_device_t *)bdl_handle->ctx;
     ret = bdl_handle->ops->read(bdl_handle, data, length,
                                 (p * bdl_handle->geometry.read_size) + offset, length);
 #else
-    dev_handle = dhara_priv_data->parent_handle;
     ret = nand_read(dev_handle, p, offset, length, data);
 #endif
     if (ret != ESP_OK) {
-        // Only ESP_FAIL is an ECC verdict; after any other error the ECC status is stale
-        bool ecc = ret == ESP_FAIL && dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED;
-        dhara_set_error(err, ecc ? DHARA_E_ECC : DHARA_E_NONE);
+        // Only ESP_FAIL is an ECC verdict; after any other error ecc_corrected_bits_status is stale
+        if (ret == ESP_FAIL) {
+            ESP_LOGE(TAG, "read page=%"PRIu32" failed: ecc=%d", p, dev_handle->chip.ecc_data.ecc_corrected_bits_status);
+        } else {
+            ESP_LOGE(TAG, "read page=%"PRIu32" failed: %s", p, esp_err_to_name(ret));
+        }
+        // Only an uncorrectable ECC verdict is E_ECC; anything else could be a host-side or transient failure
+        if (ret == ESP_FAIL &&
+                dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
+            dhara_set_error(err, DHARA_E_ECC);
+        } else {
+            dhara_set_error(err, DHARA_E_NONE);
+        }
         return -1;
+    }
+    if (!dhara_priv_data->refreshing && !dhara_priv_data->refresh_pending &&
+            dev_handle->chip.ecc_data.ecc_corrected_bits_status &&
+            nand_ecc_exceeds_data_refresh_threshold(&dev_handle->chip.ecc_data)) {
+        dhara_priv_data->refresh_block = (dhara_block_t)(p >> n->log2_ppb);
+        dhara_priv_data->refresh_pending = true;
     }
     return 0;
 }
@@ -219,8 +341,8 @@ int dhara_nand_prog(const struct dhara_nand *n, dhara_page_t p, const uint8_t *d
     ret = nand_prog(dev_handle, p, data);
 #endif
     if (ret) {
-        // ESP_ERR_NOT_FINISHED: Program Execute was issued, so the page must not be programmed again.
-        // Any other failure leaves it untouched: E_NONE keeps the block and Dhara retries the page
+        ESP_LOGE(TAG, "prog page=%"PRIu32" failed: %s", p, esp_err_to_name(ret));
+        // Only after Program Execute (ESP_ERR_NOT_FINISHED) the page may be programmed and the block is marked bad
         dhara_set_error(err, ret == ESP_ERR_NOT_FINISHED ? DHARA_E_BAD_BLOCK : DHARA_E_NONE);
         return -1;
     }
@@ -241,7 +363,8 @@ int dhara_nand_erase(const struct dhara_nand *n, dhara_block_t b, dhara_error_t 
     ret = nand_erase_block(dev_handle, b);
 #endif
     if (ret) {
-        // Erasing again is harmless; only the chip's erase-failed status retires the block
+        ESP_LOGE(TAG, "erase block=%"PRIu32" failed: %s", b, esp_err_to_name(ret));
+        // Only the chip's erase-failed status (ESP_ERR_NOT_FINISHED) retires the block
         dhara_set_error(err, ret == ESP_ERR_NOT_FINISHED ? DHARA_E_BAD_BLOCK : DHARA_E_NONE);
         return -1;
     }
@@ -312,30 +435,37 @@ int dhara_nand_is_free(const struct dhara_nand *n, dhara_page_t p)
 int dhara_nand_copy(const struct dhara_nand *n, dhara_page_t src, dhara_page_t dst, dhara_error_t *err)
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = __containerof(n, spi_nand_flash_dhara_priv_data_t, dhara_nand);
-    spi_nand_flash_device_t *dev_handle = NULL;
+    spi_nand_flash_device_t *dev_handle = dhara_priv_data->parent_handle;
     esp_err_t ret = ESP_OK;
 
 #ifdef CONFIG_NAND_FLASH_ENABLE_BDL
     assert(dhara_priv_data->bdl_handle != NULL);
     esp_blockdev_handle_t bdl_handle = dhara_priv_data->bdl_handle;
-    dev_handle = (spi_nand_flash_device_t *)bdl_handle->ctx;
     esp_blockdev_cmd_arg_copy_page_t copy_arg = {
         .src_page = src,
         .dst_page = dst
     };
     ret = dhara_priv_data->bdl_handle->ops->ioctl(bdl_handle, ESP_BLOCKDEV_CMD_COPY_PAGE, &copy_arg);
 #else
-    dev_handle = dhara_priv_data->parent_handle;
     ret = nand_copy(dev_handle, src, dst);
 #endif
     if (ret) {
-        // ESP_ERR_NOT_FINISHED: Program Execute was issued, so dst must not be programmed again.
-        // Any other failure leaves dst untouched: E_NONE keeps the block and Dhara retries src
-        if (ret == ESP_ERR_NOT_FINISHED) {
-            dhara_set_error(err, DHARA_E_BAD_BLOCK);
-        } else if (ret == ESP_FAIL && dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
-            dhara_set_error(err, DHARA_E_ECC);
+        // Only ESP_FAIL is an ECC verdict (src read, nothing programmed); after any other error
+        // ecc_corrected_bits_status is stale
+        if (ret == ESP_FAIL) {
+            ESP_LOGE(TAG, "copy src=%"PRIu32" dst=%"PRIu32" failed: ecc=%d", src, dst,
+                     dev_handle->chip.ecc_data.ecc_corrected_bits_status);
         } else {
+            ESP_LOGE(TAG, "copy src=%"PRIu32" dst=%"PRIu32" failed: %s", src, dst, esp_err_to_name(ret));
+        }
+        if (ret == ESP_FAIL &&
+                dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
+            dhara_set_error(err, DHARA_E_ECC);
+        } else if (ret == ESP_ERR_NOT_FINISHED) {
+            // dst may have been programmed: the block goes, the same page is never retried
+            dhara_set_error(err, DHARA_E_BAD_BLOCK);
+        } else {
+            // host-side or transient failure (no memory, SPI): fail without retiring the block
             dhara_set_error(err, DHARA_E_NONE);
         }
         return -1;
@@ -343,16 +473,15 @@ int dhara_nand_copy(const struct dhara_nand *n, dhara_page_t src, dhara_page_t d
     return 0;
 }
 
-/* Mosaico local extension in dhara_glue.c; private driver state stays there. */
-#include "mosaico_nand_extension.h"
-esp_err_t mosaico_nand_clear_map(spi_nand_flash_device_t *handle)
+/* Internal fast clear for full-device discard; private driver state stays in dhara_glue.c. */
+esp_err_t nand_wl_clear_map(spi_nand_flash_device_t *handle)
 {
     if (!handle || !handle->ops_priv_data) return ESP_ERR_INVALID_STATE;
-    xSemaphoreTake(handle->mutex, portMAX_DELAY);
+    xSemaphoreTakeRecursive(handle->mutex, portMAX_DELAY);
     spi_nand_flash_dhara_priv_data_t *data = handle->ops_priv_data;
     dhara_map_clear(&data->dhara_map);
     dhara_error_t error = 0;
     int result = dhara_map_sync(&data->dhara_map, &error);
-    xSemaphoreGive(handle->mutex);
+    xSemaphoreGiveRecursive(handle->mutex);
     return result ? ESP_ERR_FLASH_BASE + error : ESP_OK;
 }

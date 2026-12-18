@@ -700,7 +700,7 @@ static bool plr_verify_volume(uint8_t *actual_buf, uint8_t *expected_buf, plr_ve
     if (!plr_verify_wal(actual_buf, expected_buf, vctx)) return false;
 
     uint64_t total = 0, used = 0;
-    esp_err_t info_err = mosaico_nand_storage_info(&total, &used, NULL, NULL);
+    esp_err_t info_err = mosaico_nand_storage_info(&total, &used);
     printf("PLR_INFO err=0x%x total=%" PRIu64 " used=%" PRIu64 "\n", (unsigned)info_err, total, used);
 
     serr = mosaico_nand_storage_error();
@@ -844,7 +844,7 @@ static void plr_meta_task(void *arg)
         /* Throttle full-volume info scans (~3.9s each) to avoid starving main workload writes. */
         if ((++iter % 80U) == 0U && !atomic_load(&ctx->pause_req) && !atomic_load(&ctx->stop_req)) {
             uint64_t t = 0, u = 0;
-            esp_err_t err = mosaico_nand_storage_info(&t, &u, NULL, NULL);
+            esp_err_t err = mosaico_nand_storage_info(&t, &u);
             if (err == ESP_OK) {
                 if (t == 0 || u > t) {
                     atomic_store(&ctx->error, true);
@@ -1085,12 +1085,11 @@ TEST_CASE("P0 power-loss cycle init", "[nand][reliability][p0][manual][destructi
     TEST_ASSERT_TRUE(plr_append_wal_record("/nand/logs/wal.log", "wb", 1U, s_wal_sizes[0], buf, wal_crc, false));
     printf("PLR_COMMIT op=WAL seq=1 offset=0 len=%" PRIu32 " crc=0x%08" PRIx32 "\n", wal_len, wal_crc);
 
-    TEST_ESP_OK(mosaico_nand_storage_reclaim());
     TEST_ESP_OK(mosaico_nand_storage_error());
     TEST_ASSERT_EQUAL(MOSAICO_NAND_STORAGE_FORMAT_NOT_NEEDED, mosaico_nand_storage_recoverability());
 
     uint64_t total = 0, used = 0;
-    TEST_ESP_OK(mosaico_nand_storage_info(&total, &used, NULL, NULL));
+    TEST_ESP_OK(mosaico_nand_storage_info(&total, &used));
     TEST_ESP_OK(mosaico_nand_storage_unmount());
 
     free(buf);
@@ -1185,7 +1184,7 @@ TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructiv
     esp_err_t serr = mosaico_nand_storage_error();
     mosaico_nand_storage_recoverability_t recov = mosaico_nand_storage_recoverability();
     uint64_t total = 0, used = 0;
-    esp_err_t info_err = mosaico_nand_storage_info(&total, &used, NULL, NULL);
+    esp_err_t info_err = mosaico_nand_storage_info(&total, &used);
     if (serr != ESP_OK || recov != MOSAICO_NAND_STORAGE_FORMAT_NOT_NEEDED || info_err != ESP_OK) {
         printf("PLR_VERIFY_FAIL reason=go_state storage_err=0x%x recov=%d info_err=0x%x\n",
                (unsigned)serr, (int)recov, (unsigned)info_err);
@@ -1460,41 +1459,6 @@ TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructiv
             printf("PLR_PHASE phase=CHURN_DONE seq=%" PRIu32 "\n", op_seq);
             fflush(stdout);
         }
-
-        if ((op_seq % 6U) == 0U) {
-            atomic_store(&bg->stall_inhibit, true);
-            atomic_store(&bg->pause_req, true);
-            if (xSemaphoreTake(bg->reader_paused_sem, pdMS_TO_TICKS(15000)) != pdTRUE ||
-                xSemaphoreTake(bg->meta_paused_sem, pdMS_TO_TICKS(15000)) != pdTRUE ||
-                xSemaphoreTake(bg->bgw_paused_sem, pdMS_TO_TICKS(15000)) != pdTRUE) {
-                printf("PLR_WORKLOAD_ERROR step=BG_PAUSE err=timeout\n");
-                fflush(stdout);
-                break;
-            }
-            atomic_store(&bg->pause_req, false);
-            printf("PLR_READER_STATS reads=%" PRIu32 " meta_ops=%" PRIu32 " bg_writes=%" PRIu32 " stalls=%" PRIu32 "\n",
-                   (uint32_t)atomic_load(&bg->reads), (uint32_t)atomic_load(&bg->meta_ops),
-                   (uint32_t)atomic_load(&bg->bg_writes), (uint32_t)atomic_load(&bg->stalls));
-            printf("PLR_PHASE phase=RECLAIM_START seq=%" PRIu32 "\n", op_seq);
-            fflush(stdout);
-
-            esp_err_t err = mosaico_nand_storage_reclaim();
-            serr = mosaico_nand_storage_error();
-            recov = mosaico_nand_storage_recoverability();
-            xSemaphoreGive(bg->reader_resume_sem);
-            xSemaphoreGive(bg->meta_resume_sem);
-            xSemaphoreGive(bg->bgw_resume_sem);
-            atomic_store(&bg->stall_inhibit, false);
-
-            if (err != ESP_OK || serr != ESP_OK || recov != MOSAICO_NAND_STORAGE_FORMAT_NOT_NEEDED) {
-                printf("PLR_WORKLOAD_ERROR step=RECLAIM err=0x%x storage_err=0x%x recov=%d\n",
-                       (unsigned)err, (unsigned)serr, (int)recov);
-                fflush(stdout);
-                break;
-            }
-            printf("PLR_PHASE phase=RECLAIM_DONE seq=%" PRIu32 " err=0\n", op_seq);
-            fflush(stdout);
-        }
     }
 
     plr_bg_stop(bg);
@@ -1524,21 +1488,16 @@ TEST_CASE("P0 power-loss cycle verify", "[nand][reliability][p0][manual][plr_ver
         TEST_FAIL_MESSAGE("Volume verification failed");
     }
 
-    int64_t r_start = esp_timer_get_time();
-    esp_err_t r_err = mosaico_nand_storage_reclaim();
-    int64_t reclaim_ms = (esp_timer_get_time() - r_start) / 1000;
     uint64_t total = 0, used = 0;
-    esp_err_t info_err = mosaico_nand_storage_info(&total, &used, NULL, NULL);
+    esp_err_t info_err = mosaico_nand_storage_info(&total, &used);
     esp_err_t serr = mosaico_nand_storage_error();
     mosaico_nand_storage_recoverability_t recov = mosaico_nand_storage_recoverability();
     TEST_ESP_OK(mosaico_nand_storage_unmount());
 
-    TEST_ESP_OK(r_err);
     TEST_ESP_OK(info_err);
     TEST_ESP_OK(serr);
     TEST_ASSERT_EQUAL(MOSAICO_NAND_STORAGE_FORMAT_NOT_NEEDED, recov);
-    printf("PLR_RECLAIM_VERIFY_OK err=0x%x reclaim_ms=%" PRId64 " total=%" PRIu64 " used=%" PRIu64 "\n",
-           (unsigned)r_err, reclaim_ms, total, used);
+    printf("PLR_STORAGE_VERIFY_OK total=%" PRIu64 " used=%" PRIu64 "\n", total, used);
 
     TEST_ESP_OK(nand_test_raw_open(&s_raw, PLR_RAW_CLOCK_HZ, SPI_NAND_IO_MODE_QIO, true));
     uint32_t bad_blocks = count_bad_blocks(&s_raw);

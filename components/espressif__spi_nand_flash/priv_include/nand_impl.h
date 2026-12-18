@@ -41,17 +41,35 @@ extern "C" {
 esp_err_t nand_init_device(spi_nand_flash_config_t *config,
                            spi_nand_flash_device_t **handle);
 
+/**
+ * Tear down a device created by nand_init_device() (buffers, mutex, wait-ready
+ * resources, and the handle itself). Does not detach WL ops or Linux emulation.
+ */
+void nand_deinit_device(spi_nand_flash_device_t *handle);
+
+/**
+ * Poll STATUS until the device clears BUSY (internal use only).
+ *
+ * @param expected_operation_time_us  Typical operation time for pacing only
+ *                                    (initial ≈ expected/2, poll ≈ expected/8). Delays ≥ 100 µs
+ *                                    block via esp_timer; shorter delays busy-wait. Hang bound is
+ *                                    a fixed 400 ms, measured with esp_timer_get_time().
+ *
+ * @return
+ *         - ESP_OK: BUSY cleared
+ *         - ESP_ERR_TIMEOUT: BUSY remained set past the wait budget (missing chip / hung op)
+ *         - other: SPI/register read failure
+ */
+esp_err_t nand_wait_for_ready(spi_nand_flash_device_t *dev, uint32_t expected_operation_time_us,
+                              uint8_t *status_out);
+
 esp_err_t nand_is_bad(spi_nand_flash_device_t *handle, uint32_t b, bool *is_bad_status);
 esp_err_t nand_mark_bad(spi_nand_flash_device_t *handle, uint32_t b);
 esp_err_t nand_erase_chip(spi_nand_flash_device_t *handle);
 esp_err_t nand_erase_block(spi_nand_flash_device_t *handle, uint32_t b);
-/* ESP_ERR_NOT_FINISHED: Program Execute was issued and p may hold partial data.
- * Any other error: p is untouched. */
 esp_err_t nand_prog(spi_nand_flash_device_t *handle, uint32_t p, const uint8_t *data);
 esp_err_t nand_is_free(spi_nand_flash_device_t *handle, uint32_t p, bool *is_free_status);
 esp_err_t nand_read(spi_nand_flash_device_t *handle, uint32_t p, size_t offset, size_t length, uint8_t *data);
-/* ESP_FAIL: uncorrectable ECC on src. ESP_ERR_NOT_FINISHED: Program Execute was issued and
- * dst may hold partial data. Any other error: dst is untouched. */
 esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst);
 esp_err_t nand_get_ecc_status(spi_nand_flash_device_t *handle, uint32_t page);
 

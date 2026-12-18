@@ -3,20 +3,26 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * SPDX-FileContributor: 2015-2024 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileContributor: 2015-2026 Espressif Systems (Shanghai) CO LTD
  */
 
 #pragma once
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <assert.h>
+#include "sdkconfig.h"
 #include "spi_nand_flash.h"
 #ifdef CONFIG_IDF_TARGET_LINUX
 #include "nand_linux_mmap_emul.h"
 #endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#ifndef CONFIG_IDF_TARGET_LINUX
+#include "esp_timer.h"
+#endif
 #include "nand_device_types.h"
+#include "nand_ecc_decode.h"
 
 #ifdef CONFIG_NAND_FLASH_ENABLE_BDL
 #include "esp_blockdev.h"
@@ -35,8 +41,15 @@ extern "C" {
 // Single-plane devices whose Internal Data Move requires same odd/even block
 // parity (e.g. some GigaDevice parts). nand_copy() uses a RAM path when parity differs.
 #define NAND_FLAG_IDM_SAME_PARITY_REQUIRED    BIT(2)
-// Factory bad-block marker is OOB byte 0 of page 0, read with ECC disabled.
-#define NAND_FLAG_BBM_RAW_FIRST_BYTE         BIT(3)
+// Factory bad-block marker occupies only OOB byte 0 of page 0.
+#define NAND_FLAG_BBM_FIRST_BYTE_ONLY        BIT(3)
+
+/** Floor log2(n) via clz; n must be > 0 (caller validates power-of-two page/ppb). */
+static inline uint8_t nand_log2_u32(uint32_t n)
+{
+    assert(n > 0);
+    return (uint8_t)(31 - __builtin_clz(n));
+}
 
 // Legacy typedef for compatibility - now uses nand_flash_geometry_t internally
 typedef nand_flash_geometry_t spi_nand_chip_t;
@@ -59,36 +72,31 @@ struct spi_nand_flash_device_t {
     spi_nand_flash_config_t config;
     spi_nand_chip_t chip;                  // Geometry (legacy typedef for nand_flash_geometry_t)
     nand_device_info_t device_info;        // Device identification (manufacturer, device ID, chip name)
+    spi_nand_chip_source_t chip_source; /*!< DATABASE, ONFI, or KCONFIG */
+#if CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION
+    spi_nand_generic_probe_report_t generic_report;
+#endif /* CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION */
     const spi_nand_ops *ops;
     void *ops_priv_data;
-    const nand_ecc_status_t *ecc_2bit_status_map;  // Optional chip-specific C0h decoding.
-    uint8_t qio_dummy_cycles;
+    const nand_ecc_decoder_t *ecc_decoder;  // Per-chip ECC status decoder; never NULL after init
+    uint8_t qio_dummy_cycles;               // Dummy clocks after the EBh column address
     uint8_t *work_buffer;
     uint8_t *read_buffer;
     uint8_t *temp_buffer;
-    SemaphoreHandle_t mutex;
+    uint8_t *bbt; /* 2-bit per block: 0=unknown, 1=good, 2=bad */
+    bool allow_read_refresh;
+    SemaphoreHandle_t mutex;                /* Recursive: public API, wrap and Flash BDL ops nest */
+#ifndef CONFIG_IDF_TARGET_LINUX
+    /* One-shot timer + binary sem for µs sleeps in nand_wait_for_ready().
+     * Shared per device: relies on `mutex` so only one nand_wait_for_ready()
+     * runs at a time, otherwise waiters can steal wakeups. */
+    esp_timer_handle_t wait_timer;
+    SemaphoreHandle_t wait_sem;
+#endif
 #ifdef CONFIG_IDF_TARGET_LINUX
     nand_mmap_emul_handle_t *emul_handle;
 #endif
 };
-
-/** @return true if corrected-bit ECC class meets or exceeds the data-refresh threshold */
-static inline bool nand_ecc_exceeds_data_refresh_threshold(const spi_nand_flash_device_t *handle)
-{
-    uint8_t min_bits_corrected = 0;
-    if (handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_1_TO_3_BITS_CORRECTED) {
-        min_bits_corrected = 1;
-    } else if (handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_4_TO_6_BITS_CORRECTED) {
-        min_bits_corrected = 4;
-    } else if (handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_7_8_BITS_CORRECTED) {
-        min_bits_corrected = 7;
-    } else if (handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_1_TO_4_BITS_CORRECTED) {
-        min_bits_corrected = 1;
-    } else if (handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_5_TO_8_BITS_CORRECTED) {
-        min_bits_corrected = 5;
-    }
-    return min_bits_corrected >= handle->chip.ecc_data.ecc_data_refresh_threshold;
-}
 
 /**
  * @brief Attach wear-leveling operations to NAND device (internal use only)
@@ -116,6 +124,10 @@ esp_err_t nand_wl_attach_ops(spi_nand_flash_device_t *handle);
  *         - ESP_OK: Success
  */
 esp_err_t nand_wl_detach_ops(spi_nand_flash_device_t *handle);
+
+esp_err_t nand_wl_clear_map(spi_nand_flash_device_t *handle);
+
+esp_err_t spi_nand_flash_read_page_ext(spi_nand_flash_device_t *handle, uint8_t *buffer, uint32_t page_id, bool allow_refresh);
 
 #ifdef __cplusplus
 }

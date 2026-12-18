@@ -1,6 +1,5 @@
-#include "mosaico_nand_extension.h"
 /*
- * SPDX-FileCopyrightText: 2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -50,7 +49,7 @@ static esp_err_t spi_nand_flash_wl_blockdev_read(esp_blockdev_handle_t handle, u
 
     esp_err_t ret = ESP_OK;
     for (uint32_t page_id = start_page_id; page_id < (start_page_id + page_count); page_id++) {
-        ret = spi_nand_flash_read_page(dev_handle, dst_buf, page_id);
+        ret = spi_nand_flash_read_page_ext(dev_handle, dst_buf, page_id, !handle->device_flags.read_only);
         if (ret) {
             ESP_LOGE(TAG, "%s, Failed to read the page, result=0x%08x", __func__, ret);
             return ret;
@@ -131,8 +130,8 @@ static esp_err_t spi_nand_flash_wl_blockdev_erase(esp_blockdev_handle_t handle, 
         }
     }
     /* Logical erase is TRIM: unmapped reads are FF. Dhara already
-     * performs automatic GC in write/trim; copying one more page
-     * here adds wear and latency for every LittleFS allocation. */
+     * performs automatic GC in write/trim; forcing GC here adds wear
+     * and latency for every LittleFS allocation. */
     ESP_LOGV(TAG, "erase - start_addr=0x%.16" PRIx64 ", size=0x%zx, result=0x%08x", start_addr, erase_len, ret);
     return ret;
 }
@@ -154,12 +153,6 @@ static esp_err_t spi_nand_flash_wl_blockdev_ioctl(esp_blockdev_handle_t handle, 
     spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)nand_bdl->ctx;
 
     switch (cmd) {
-
-    case MOSAICO_NAND_DISCARD_ALL: {
-        extern esp_err_t mosaico_nand_clear_map(spi_nand_flash_device_t *handle);
-        if (*(const uint32_t *)args != MOSAICO_NAND_DISCARD_CONFIRM) return ESP_ERR_INVALID_ARG;
-        return mosaico_nand_clear_map(dev_handle);
-    }
     case ESP_BLOCKDEV_CMD_MARK_DELETED: {
         esp_blockdev_cmd_arg_erase_t *trim_arg = (esp_blockdev_cmd_arg_erase_t *)args;
         uint32_t page_size = (uint32_t)handle->geometry.write_size;
@@ -180,6 +173,10 @@ static esp_err_t spi_nand_flash_wl_blockdev_ioctl(esp_blockdev_handle_t handle, 
             ESP_LOGE(TAG, "TRIM range exceeds device bounds: start_page_id=%"PRIu32" count=%"PRIu32" total=%"PRIu32"",
                      start_page_id, page_count, total_pages);
             return ESP_ERR_INVALID_ARG;
+        }
+        /* Fast-path full-device discard so format resets Dhara O(1) even if GC hit an uncorrectable page. */
+        if (start_page_id == 0 && page_count == total_pages) {
+            return nand_wl_clear_map(dev_handle);
         }
         for (uint32_t page_id = start_page_id; page_id < (start_page_id + page_count); page_id++) {
             ret = spi_nand_flash_trim(dev_handle, page_id);
@@ -234,6 +231,11 @@ esp_err_t spi_nand_flash_wl_get_blockdev(esp_blockdev_handle_t nand_bdl, esp_blo
 
     spi_nand_flash_device_t *dev = (spi_nand_flash_device_t *)nand_bdl->ctx;
     ESP_RETURN_ON_FALSE(dev != NULL, ESP_ERR_INVALID_ARG, TAG, "spi_nand_flash_device_t pointer cannot be NULL");
+
+    if (spi_nand_chip_source_is_generic(dev->chip_source)) {
+        ESP_LOGE(TAG, "Wear-leveling BDL is not supported on the generic chip detection path");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
 
     // Validate that Flash BDL operations are available
     ESP_RETURN_ON_FALSE(nand_bdl->ops != NULL, ESP_ERR_INVALID_STATE, TAG, "Flash BDL ops cannot be NULL");

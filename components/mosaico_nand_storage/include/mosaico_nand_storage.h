@@ -56,8 +56,7 @@ typedef enum {
  * on-disk geometry and never formats automatically. Repeated mount is a no-op;
  * unmount before changing configuration. Failures release partial resources. */
 esp_err_t mosaico_nand_storage_mount(const mosaico_nand_storage_config_t *config);
-/* Stop and drain external VFS users before unmount/format. Open files or
- * directories reject the operation. Unmount is idempotent. */
+/* Stop and drain external VFS users before unmount/format. Unmount is idempotent. */
 esp_err_t mosaico_nand_storage_unmount(void);
 /* Explicitly destructive: clear logical mappings and recreate/mount LittleFS.
  * The application must obtain user confirmation and quiesce its users first. */
@@ -69,14 +68,8 @@ void mosaico_nand_storage_clear_error(void);
 /* An uncorrectable page that blocks write/trim garbage collection reports
  * RECOVERABLE_FORMAT, and its error, until the volume is formatted or remounted. */
 mosaico_nand_storage_recoverability_t mosaico_nand_storage_recoverability(void);
-/* Read committed usage; cancellation preserves outputs. The callback must not
- * perform IO or call storage APIs. Mutations invalidate the usage cache. */
-esp_err_t mosaico_nand_storage_info(uint64_t *total, uint64_t *used,
-                                  bool (*cancel)(void *), void *ctx);
-/* Explicit synchronous maintenance after commit. Rejects open handles; holds
- * the VFS lock through the complete traversal/TRIM and never formats data.
- * Concurrent lifecycle/maintenance calls return INVALID_STATE. */
-esp_err_t mosaico_nand_storage_reclaim(void);
+/* Read committed usage via esp_littlefs_blockdev_info(). */
+esp_err_t mosaico_nand_storage_info(uint64_t *total, uint64_t *used);
 
 #ifdef __cplusplus
 }

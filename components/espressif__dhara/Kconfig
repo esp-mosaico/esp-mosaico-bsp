@@ -13,4 +13,23 @@ menu "Dhara FTL Configuration"
             This grows in-RAM struct dhara_map by 140 bytes. Disable this to
             recover that RAM at the cost of losing the read-path speedup.
 
+    config DHARA_MAP_L2P_CACHE
+        bool "Enable full L2P table cache in PSRAM"
+        default y
+        help
+            Maintains an optional in-RAM logical-to-physical page map
+            (2 bytes per logical sector / 128 KiB for <= 65536 pages, or
+            4 bytes per sector for larger chips) when allocated by the glue
+            layer. Turns random lookups, trim probes, and GC stale-page
+            checks into O(1) memory accesses.
+
+    config DHARA_JOURNAL_META_CACHE_PAGES
+        int "Checkpoint metapage cache slots in PSRAM (0 disables)"
+        range 0 1024
+        default 64
+        help
+            4-way set-associative cache of full Dhara checkpoint pages
+            allocated by the glue layer in PSRAM (128 KiB for 64 2KB pages).
+            Eliminates repeated 132-byte metadata reads during cold scans.
+
 endmenu

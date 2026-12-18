@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * SPDX-FileContributor: 2015-2023 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileContributor: 2015-2026 Espressif Systems (Shanghai) CO LTD
  */
 
 #include <string.h>
@@ -368,6 +368,11 @@ fail:
     return ret;
 }
 
+esp_err_t spi_nand_read_sio(spi_nand_flash_device_t *handle, uint8_t *data, uint16_t column, uint16_t length)
+{
+    return spi_nand_fast_read(handle, data, column, length);
+}
+
 esp_err_t spi_nand_read(spi_nand_flash_device_t *handle, uint8_t *data, uint16_t column, uint16_t length)
 {
     if (handle->config.io_mode == SPI_NAND_IO_MODE_DOUT || handle->config.io_mode == SPI_NAND_IO_MODE_DIO) {
@@ -391,12 +396,15 @@ esp_err_t spi_nand_program_execute(spi_nand_flash_device_t *handle, uint32_t pag
 
 esp_err_t spi_nand_program_load(spi_nand_flash_device_t *handle, const uint8_t *data, uint16_t column, uint16_t length)
 {
-    uint8_t cmd = CMD_PROGRAM_LOAD;
-    uint32_t spi_flags = 0;
-    if (handle->config.io_mode == SPI_NAND_IO_MODE_QOUT || handle->config.io_mode == SPI_NAND_IO_MODE_QIO) {
-        cmd = CMD_PROGRAM_LOAD_X4;
-        spi_flags = SPI_TRANS_MODE_QIO;
-    }
+    const bool quad = handle->config.io_mode == SPI_NAND_IO_MODE_QOUT || handle->config.io_mode == SPI_NAND_IO_MODE_QIO;
+    const uint16_t page_mask = (1U << handle->chip.log2_page_size) - 1U;
+    /* Full main-data page loads reset the rest of the on-chip cache to 0xFF, skipping pre-read. */
+    const bool full_main_load = (length == handle->chip.page_size) &&
+                                ((column & page_mask) == 0) &&
+                                ((column & handle->chip.page_size) == 0);
+    uint8_t cmd = full_main_load ? (quad ? CMD_PROGRAM_LOAD_X4_RESET : CMD_PROGRAM_LOAD_RESET)
+                                 : (quad ? CMD_PROGRAM_LOAD_X4 : CMD_PROGRAM_LOAD);
+    uint32_t spi_flags = quad ? SPI_TRANS_MODE_QIO : 0;
 
     const uint8_t *data_write = data;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)

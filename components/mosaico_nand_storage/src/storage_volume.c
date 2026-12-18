@@ -60,13 +60,18 @@ esp_err_t storage_volume_size(esp_blockdev_handle_t source, uint64_t *bytes)
         .block_count = 0, /* Read the original size from the superblock. */
         .cache_size = page, .lookahead_size = 16, .block_cycles = -1,
     };
+    const uint8_t prev_ro = source->device_flags.read_only;
+    source->device_flags.read_only = 1;
     lfs_t fs;
     int result = lfs_mount(&fs, &config);
-    if (result)
+    if (result) {
+        source->device_flags.read_only = prev_ro;
         return result == LFS_ERR_NOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
     struct lfs_fsinfo info;
     result = lfs_fs_stat(&fs, &info);
     const int unmount = lfs_unmount(&fs);
+    source->device_flags.read_only = prev_ro;
     if (result || unmount) return ESP_FAIL;
     const uint64_t stored = (uint64_t)info.block_count * info.block_size;
     if (!info.block_count || info.block_size != page || stored > source->geometry.disk_size) {

@@ -1,7 +1,7 @@
 dependencies:
   espressif/dhara:
     require: public
-    version: "==1.1.0"
+    version: "==1.1.1"
     override_path: ../espressif__dhara
   idf:
     require: public
@@ -11,7 +11,7 @@ documentation: https://github.com/espressif/idf-extra-components/tree/main/spi_n
 issues: https://github.com/espressif/idf-extra-components/issues
 repository: git://github.com/espressif/idf-extra-components.git
 repository_info:
-  commit_sha: cc69ba1ff55bafd9cc39d0694984e72e0517cb08
+  commit_sha: 7946a76258622b0bf5d3fa7a55725b8d94bfa67e
   path: spi_nand_flash
 url: https://github.com/espressif/idf-extra-components/tree/master/spi_nand_flash
-version: 1.4.4
+version: 1.5.1

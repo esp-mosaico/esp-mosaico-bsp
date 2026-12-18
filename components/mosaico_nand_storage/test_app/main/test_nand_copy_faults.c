@@ -8,7 +8,6 @@
 #include "bsp/nand_flash.h"
 #include "esp_nand_blockdev.h"
 #include "esp_rom_sys.h"
-#include "mosaico_nand_extension.h"
 #include "mosaico_nand_storage.h"
 #include "nand.h"
 #include "nand_test_common.h"
@@ -16,8 +15,8 @@
 #include "unity.h"
 
 /* Faults are injected through the linker wraps in CMakeLists.txt; the driver is unmodified. */
-#define MAX_COPIES 64U
-#define MAX_PROGS 128U
+#define MAX_COPIES 128U
+#define MAX_PROGS 256U
 #define MAX_MARKS 8U
 #define MAX_PAGES (1U << 17)
 #define MAX_PAGE_SIZE 4096U
@@ -56,6 +55,9 @@ static struct {
     uint32_t marks[MAX_MARKS];
     size_t mark_count;
     uint32_t double_programs;
+    bool ecc_inject_armed;
+    uint32_t ecc_inject_page;
+    nand_ecc_status_t ecc_inject_status;
 } s_fault;
 static uint32_t s_programmed[MAX_PAGES / 32U];
 static esp_blockdev_handle_t s_device;
@@ -65,6 +67,7 @@ static uint8_t s_actual[MAX_PAGE_SIZE];
 
 esp_err_t __real_nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst);
 esp_err_t __real_nand_prog(spi_nand_flash_device_t *handle, uint32_t page, const uint8_t *data);
+esp_err_t __real_nand_read(spi_nand_flash_device_t *handle, uint32_t page, size_t offset, size_t length, uint8_t *data);
 esp_err_t __real_nand_mark_bad(spi_nand_flash_device_t *handle, uint32_t block);
 esp_err_t __real_spi_nand_read_page(spi_nand_flash_device_t *handle, uint32_t page);
 esp_err_t __real_spi_nand_program_load(spi_nand_flash_device_t *handle, const uint8_t *data, uint16_t column,
@@ -107,6 +110,16 @@ esp_err_t __wrap_spi_nand_program_load(spi_nand_flash_device_t *handle, const ui
         return ESP_ERR_TIMEOUT;
     }
     return __real_spi_nand_program_load(handle, data, column, length);
+}
+
+esp_err_t __wrap_nand_read(spi_nand_flash_device_t *handle, uint32_t page, size_t offset, size_t length, uint8_t *data)
+{
+    esp_err_t ret = __real_nand_read(handle, page, offset, length, data);
+    if (s_fault.active && ret == ESP_OK && s_fault.ecc_inject_armed && page == s_fault.ecc_inject_page) {
+        s_fault.ecc_inject_armed = false;
+        handle->chip.ecc_data.ecc_corrected_bits_status = s_fault.ecc_inject_status;
+    }
+    return ret;
 }
 
 /* Record instead of writing the marker, so the test board keeps its blocks. */
@@ -200,8 +213,11 @@ static void fault_open(void)
     /* An empty map skips the clear, which would leave the head where the last test stopped. */
     memset(s_expected, 0xA5, s_page_size);
     TEST_ESP_OK(s_device->ops->write(s_device, s_expected, 0, s_page_size));
-    uint32_t token = MOSAICO_NAND_DISCARD_CONFIRM;
-    TEST_ESP_OK(s_device->ops->ioctl(s_device, MOSAICO_NAND_DISCARD_ALL, &token));
+    esp_blockdev_cmd_arg_erase_t trim_all = {
+        .start_addr = 0,
+        .erase_len = (size_t)s_device->geometry.disk_size,
+    };
+    TEST_ESP_OK(s_device->ops->ioctl(s_device, ESP_BLOCKDEV_CMD_MARK_DELETED, &trim_all));
     memset(&s_fault, 0, sizeof(s_fault));
     memset(s_programmed, 0, sizeof(s_programmed));
     s_fault.log2_ppb = info.geometry.log2_ppb;
@@ -395,5 +411,154 @@ TEST_CASE("P0 checkpoint failing repeatedly before Program Execute retires the b
     TEST_ASSERT_EQUAL(0, s_fault.double_programs);
     printf("copy_fault checkpoint retired page=%" PRIu32 " sectors=%" PRIu32 "\n", checkpoint, written);
     verify_sectors(written);
+    nand_copy_fault_cleanup();
+}
+
+static void setup_full_block_60(uint32_t *out_sector, uint32_t *out_page0, uint32_t *out_total_sectors)
+{
+    const uint32_t page_mask = (1U << s_fault.log2_ppb) - 1U;
+    bool found_block = false;
+    uint32_t target_sector = 0;
+    uint32_t target_page0 = 0;
+    uint32_t total = 0;
+
+    while (total < 128U) {
+        const size_t before = s_fault.prog_count;
+        TEST_ESP_OK(write_sector(total));
+        TEST_ASSERT_TRUE(s_fault.prog_count > before);
+        const uint32_t phys = s_fault.progs[before].page;
+        if (!found_block && (phys & page_mask) == 0U) {
+            found_block = true;
+            target_sector = total;
+            target_page0 = phys;
+        }
+        ++total;
+        if (found_block && total >= target_sector + 64U) {
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(found_block);
+    TEST_ESP_OK(sync_device());
+    *out_sector = target_sector;
+    *out_page0 = target_page0;
+    *out_total_sectors = total;
+}
+
+TEST_CASE("P0 ECC refresh relocates live pages of weak data block", "[nand][storage][p0][auto][destructive]")
+{
+    fault_open();
+    uint32_t target_sector = 0, page0 = 0, total_sectors = 0;
+    setup_full_block_60(&target_sector, &page0, &total_sectors);
+    const uint32_t b0 = page0 >> s_fault.log2_ppb;
+
+    s_fault.copy_count = 0;
+    s_fault.prog_count = 0;
+    s_fault.ecc_inject_page = page0;
+    s_fault.ecc_inject_status = NAND_ECC_5_TO_8_BITS_CORRECTED;
+    s_fault.ecc_inject_armed = true;
+
+    TEST_ESP_OK(s_device->ops->read(s_device, s_actual, s_page_size,
+                                    (uint64_t)target_sector * s_page_size, s_page_size));
+    nand_test_fill_random(s_expected, s_page_size, DATA_SEED + target_sector);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(s_expected, s_actual, s_page_size);
+    TEST_ASSERT_FALSE(s_fault.ecc_inject_armed);
+    TEST_ASSERT_EQUAL(60, s_fault.copy_count);
+    for (size_t i = 0; i < s_fault.copy_count && i < MAX_COPIES; ++i) {
+        TEST_ASSERT_EQUAL(ESP_OK, s_fault.copies[i].ret);
+        TEST_ASSERT_NOT_EQUAL_UINT32(b0, s_fault.copies[i].dst >> s_fault.log2_ppb);
+    }
+    TEST_ASSERT_EQUAL(0, s_fault.double_programs);
+
+    /* Unmapped 0xFF reads must stay read-only and never inherit stale ECC warnings. */
+    const size_t copies_before_unmapped = s_fault.copy_count;
+    const size_t progs_before_unmapped = s_fault.prog_count;
+    TEST_ESP_OK(s_device->ops->read(s_device, s_actual, s_page_size, 500ULL * s_page_size, s_page_size));
+    for (uint32_t i = 0; i < s_page_size; ++i) {
+        TEST_ASSERT_EQUAL_HEX8(0xFF, s_actual[i]);
+    }
+    TEST_ASSERT_EQUAL(copies_before_unmapped, s_fault.copy_count);
+    TEST_ASSERT_EQUAL(progs_before_unmapped, s_fault.prog_count);
+
+    TEST_ESP_OK(sync_device());
+    verify_sectors(total_sectors);
+    nand_copy_fault_cleanup();
+}
+
+TEST_CASE("P0 ECC refresh relocates block on weak checkpoint metapage", "[nand][storage][p0][auto][destructive]")
+{
+    fault_open();
+    uint32_t target_sector = 0, page0 = 0, total_sectors = 0;
+    setup_full_block_60(&target_sector, &page0, &total_sectors);
+    const uint32_t b0 = page0 >> s_fault.log2_ppb;
+    const uint32_t cp0 = page0 | 15U;
+
+    /* Reopen to clear L2P and checkpoint metapage PSRAM caches before reading. */
+    TEST_ESP_OK(s_device->ops->release(s_device));
+    s_device = NULL;
+    TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &s_device));
+
+    s_fault.copy_count = 0;
+    s_fault.prog_count = 0;
+    s_fault.ecc_inject_page = cp0;
+    s_fault.ecc_inject_status = NAND_ECC_5_TO_8_BITS_CORRECTED;
+    s_fault.ecc_inject_armed = true;
+
+    TEST_ESP_OK(s_device->ops->read(s_device, s_actual, s_page_size,
+                                    (uint64_t)target_sector * s_page_size, s_page_size));
+    nand_test_fill_random(s_expected, s_page_size, DATA_SEED + target_sector);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(s_expected, s_actual, s_page_size);
+    TEST_ASSERT_FALSE(s_fault.ecc_inject_armed);
+    TEST_ASSERT_EQUAL(60, s_fault.copy_count);
+    for (size_t i = 0; i < s_fault.copy_count && i < MAX_COPIES; ++i) {
+        TEST_ASSERT_EQUAL(ESP_OK, s_fault.copies[i].ret);
+        TEST_ASSERT_NOT_EQUAL_UINT32(b0, s_fault.copies[i].dst >> s_fault.log2_ppb);
+    }
+    TEST_ASSERT_EQUAL(0, s_fault.double_programs);
+
+    TEST_ESP_OK(sync_device());
+    verify_sectors(total_sectors);
+    nand_copy_fault_cleanup();
+}
+
+TEST_CASE("P0 ECC refresh skips read-only device and survives refresh failure", "[nand][storage][p0][auto][destructive]")
+{
+    fault_open();
+    uint32_t target_sector = 0, page0 = 0, total_sectors = 0;
+    setup_full_block_60(&target_sector, &page0, &total_sectors);
+
+    s_fault.copy_count = 0;
+    s_fault.prog_count = 0;
+    s_device->device_flags.read_only = 1;
+    s_fault.ecc_inject_page = page0;
+    s_fault.ecc_inject_status = NAND_ECC_5_TO_8_BITS_CORRECTED;
+    s_fault.ecc_inject_armed = true;
+
+    TEST_ESP_OK(s_device->ops->read(s_device, s_actual, s_page_size,
+                                    (uint64_t)target_sector * s_page_size, s_page_size));
+    nand_test_fill_random(s_expected, s_page_size, DATA_SEED + target_sector);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(s_expected, s_actual, s_page_size);
+    TEST_ASSERT_FALSE(s_fault.ecc_inject_armed);
+    TEST_ASSERT_EQUAL(0, s_fault.copy_count);
+    TEST_ASSERT_EQUAL(0, s_fault.prog_count);
+
+    s_device->device_flags.read_only = 0;
+    s_fault.copy_count = 0;
+    s_fault.prog_count = 0;
+    s_fault.ecc_inject_page = page0;
+    s_fault.ecc_inject_status = NAND_ECC_5_TO_8_BITS_CORRECTED;
+    s_fault.ecc_inject_armed = true;
+    s_fault.fail_copy_read = true;
+
+    TEST_ESP_OK(s_device->ops->read(s_device, s_actual, s_page_size,
+                                    (uint64_t)target_sector * s_page_size, s_page_size));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(s_expected, s_actual, s_page_size);
+    TEST_ASSERT_FALSE(s_fault.ecc_inject_armed);
+    TEST_ASSERT_FALSE(s_fault.fail_copy_read);
+    TEST_ASSERT_EQUAL(1, s_fault.copy_count);
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, s_fault.copies[0].ret);
+    TEST_ASSERT_EQUAL(0, s_fault.mark_count);
+
+    TEST_ESP_OK(sync_device());
+    verify_sectors(total_sectors);
     nand_copy_fault_cleanup();
 }

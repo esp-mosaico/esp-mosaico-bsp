@@ -36,3 +36,25 @@ const char *nand_test_chip_name(const nand_test_raw_t *ctx);
 uint8_t nand_test_manufacturer_id(const nand_test_raw_t *ctx);
 uint16_t nand_test_device_id(const nand_test_raw_t *ctx);
 uint8_t nand_test_ecc_status(const nand_test_raw_t *ctx);
+
+typedef struct {
+    uint64_t map_read_calls;
+    uint64_t map_read_us;
+    uint64_t read_meta_calls;
+    uint64_t read_meta_us;
+    uint64_t read_meta_same_cp_hits;
+    uint64_t read_meta_lru16_hits;
+    uint64_t nand_read_calls;
+    uint64_t nand_read_us;
+    uint64_t nand_read_meta_calls;
+    uint64_t nand_read_meta_us;
+    uint64_t nand_read_data_calls;
+    uint64_t nand_read_data_us;
+    uint64_t unique_sectors;
+    uint32_t sample_sectors[16];
+    uint32_t sample_count;
+} nand_perf_stats_t;
+
+void nand_perf_probe_reset(void);
+void nand_perf_probe_enable(bool enable);
+void nand_perf_probe_get(nand_perf_stats_t *out);

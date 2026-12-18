@@ -11,13 +11,14 @@
 #include "esp_check.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
-#include "mosaico_nand_extension.h"
+#include "dhara/journal.h"
+#include "dhara/map.h"
+#include "dhara/nand.h"
 #include "nand.h"
 #include "nand_impl.h"
 #include "nand_private/nand_impl_wrap.h"
 #include "spi_nand_oper.h"
 
-#define NAND_TEST_BOOTSTRAP_HZ 20000000U
 #define NAND_TEST_READY_TIMEOUT_US 100000U
 
 static nand_test_raw_t *s_active;
@@ -62,31 +63,15 @@ static esp_err_t add_bus(nand_test_raw_t *ctx, uint32_t clock_hz, bool quad)
     return err;
 }
 
-static esp_err_t prepare_quad(nand_test_raw_t *ctx)
-{
-    ESP_RETURN_ON_ERROR(add_bus(ctx, NAND_TEST_BOOTSTRAP_HZ, false), "nand_test", "add bootstrap bus");
-    esp_err_t err = mosaico_nand_prepare_quad(ctx->spi);
-    if (ctx->spi) {
-        esp_err_t cleanup = spi_bus_remove_device(ctx->spi);
-        ctx->spi = NULL;
-        if (err == ESP_OK) err = cleanup;
-    }
-    if (ctx->bus_initialized) {
-        esp_err_t cleanup = spi_bus_free(BSP_NAND_SPI_HOST);
-        ctx->bus_initialized = false;
-        if (err == ESP_OK) err = cleanup;
-    }
-    return err;
-}
-
 esp_err_t nand_test_raw_open(nand_test_raw_t *ctx, uint32_t clock_hz, spi_nand_flash_io_mode_t mode, bool poll_short)
 {
     if (!ctx || !clock_hz || clock_hz > 80000000U || s_active) return ESP_ERR_INVALID_ARG;
     memset(ctx, 0, sizeof(*ctx));
-    ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_HOLD), "nand_test", "release HOLD");
-    ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_WP), "nand_test", "release WP");
     bool quad = mode == SPI_NAND_IO_MODE_QIO || mode == SPI_NAND_IO_MODE_QOUT;
-    if (quad) ESP_RETURN_ON_ERROR(prepare_quad(ctx), "nand_test", "prepare quad mode");
+    if (!quad) {
+        ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_HOLD), "nand_test", "release HOLD");
+        ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_WP), "nand_test", "release WP");
+    }
     ESP_RETURN_ON_ERROR(add_bus(ctx, clock_hz, quad), "nand_test", "add test bus");
     spi_nand_flash_config_t config = {
         .device_handle = ctx->spi,
@@ -120,6 +105,8 @@ void nand_test_raw_close(nand_test_raw_t *ctx)
     if (ctx->bus_initialized) {
         (void)spi_bus_free(BSP_NAND_SPI_HOST);
         ctx->bus_initialized = false;
+        (void)gpio_reset_pin(BSP_NAND_HOLD);
+        (void)gpio_reset_pin(BSP_NAND_WP);
     }
     if (s_active == ctx) s_active = NULL;
 }
@@ -219,3 +206,112 @@ const char *nand_test_chip_name(const nand_test_raw_t *ctx) { return ctx && ctx-
 uint8_t nand_test_manufacturer_id(const nand_test_raw_t *ctx) { return ctx && ctx->flash ? ctx->flash->device_info.manufacturer_id : 0; }
 uint16_t nand_test_device_id(const nand_test_raw_t *ctx) { return ctx && ctx->flash ? ctx->flash->device_info.device_id : 0; }
 uint8_t nand_test_ecc_status(const nand_test_raw_t *ctx) { return ctx && ctx->flash ? ctx->flash->chip.ecc_data.ecc_corrected_bits_status : NAND_ECC_MAX; }
+
+#define PERF_LRU_CAP 16U
+#define PERF_BITMAP_SECTORS 65536U
+
+static struct {
+    bool enabled;
+    nand_perf_stats_t stats;
+    dhara_page_t last_cp;
+    dhara_page_t lru[PERF_LRU_CAP];
+    size_t lru_count;
+    uint8_t seen_bitmap[PERF_BITMAP_SECTORS / 8U];
+} s_perf;
+
+int __real_dhara_map_read(struct dhara_map *m, dhara_sector_t s, uint8_t *data, dhara_error_t *err);
+int __real_dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p, uint8_t *buf, dhara_error_t *err);
+int __real_dhara_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, size_t length,
+                           uint8_t *data, dhara_error_t *err);
+
+void nand_perf_probe_reset(void)
+{
+    bool enabled = s_perf.enabled;
+    memset(&s_perf, 0, sizeof(s_perf));
+    s_perf.enabled = enabled;
+    s_perf.last_cp = DHARA_PAGE_NONE;
+}
+
+void nand_perf_probe_enable(bool enable)
+{
+    s_perf.enabled = enable;
+}
+
+void nand_perf_probe_get(nand_perf_stats_t *out)
+{
+    if (out) *out = s_perf.stats;
+}
+
+static void record_cp_locality(dhara_page_t cp)
+{
+    if (cp == s_perf.last_cp) ++s_perf.stats.read_meta_same_cp_hits;
+    s_perf.last_cp = cp;
+    size_t idx = s_perf.lru_count;
+    for (size_t i = 0; i < s_perf.lru_count; ++i) {
+        if (s_perf.lru[i] == cp) {
+            idx = i;
+            ++s_perf.stats.read_meta_lru16_hits;
+            break;
+        }
+    }
+    if (idx < s_perf.lru_count) {
+        memmove(&s_perf.lru[1], &s_perf.lru[0], idx * sizeof(s_perf.lru[0]));
+        s_perf.lru[0] = cp;
+    } else {
+        size_t shift = s_perf.lru_count < PERF_LRU_CAP ? s_perf.lru_count : PERF_LRU_CAP - 1U;
+        if (shift) memmove(&s_perf.lru[1], &s_perf.lru[0], shift * sizeof(s_perf.lru[0]));
+        s_perf.lru[0] = cp;
+        if (s_perf.lru_count < PERF_LRU_CAP) ++s_perf.lru_count;
+    }
+}
+
+int __wrap_dhara_map_read(struct dhara_map *m, dhara_sector_t s, uint8_t *data, dhara_error_t *err)
+{
+    if (!s_perf.enabled) return __real_dhara_map_read(m, s, data, err);
+    if (s < PERF_BITMAP_SECTORS) {
+        const uint8_t bit = 1U << (s & 7U);
+        if (!(s_perf.seen_bitmap[s >> 3] & bit)) {
+            s_perf.seen_bitmap[s >> 3] |= bit;
+            ++s_perf.stats.unique_sectors;
+        }
+    }
+    if (s_perf.stats.sample_count < 16U) {
+        s_perf.stats.sample_sectors[s_perf.stats.sample_count++] = s;
+    }
+    int64_t t0 = esp_timer_get_time();
+    int ret = __real_dhara_map_read(m, s, data, err);
+    s_perf.stats.map_read_us += (uint64_t)(esp_timer_get_time() - t0);
+    ++s_perf.stats.map_read_calls;
+    return ret;
+}
+
+int __wrap_dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p, uint8_t *buf, dhara_error_t *err)
+{
+    if (!s_perf.enabled) return __real_dhara_journal_read_meta(j, p, buf, err);
+    const dhara_page_t cp = p | ((1U << j->log2_ppc) - 1U);
+    record_cp_locality(cp);
+    int64_t t0 = esp_timer_get_time();
+    int ret = __real_dhara_journal_read_meta(j, p, buf, err);
+    s_perf.stats.read_meta_us += (uint64_t)(esp_timer_get_time() - t0);
+    ++s_perf.stats.read_meta_calls;
+    return ret;
+}
+
+int __wrap_dhara_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, size_t length,
+                           uint8_t *data, dhara_error_t *err)
+{
+    if (!s_perf.enabled) return __real_dhara_nand_read(n, p, offset, length, data, err);
+    int64_t t0 = esp_timer_get_time();
+    int ret = __real_dhara_nand_read(n, p, offset, length, data, err);
+    uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
+    ++s_perf.stats.nand_read_calls;
+    s_perf.stats.nand_read_us += dt;
+    if (length < (1U << n->log2_page_size)) {
+        ++s_perf.stats.nand_read_meta_calls;
+        s_perf.stats.nand_read_meta_us += dt;
+    } else {
+        ++s_perf.stats.nand_read_data_calls;
+        s_perf.stats.nand_read_data_us += dt;
+    }
+    return ret;
+}

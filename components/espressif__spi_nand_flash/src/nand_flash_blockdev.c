@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: 2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <inttypes.h>
 #include <string.h>
+#include "sdkconfig.h"
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
@@ -22,11 +23,42 @@
 
 static const char *TAG = "nand_flash_blockdev";
 
+/* Recursive: the WL layer already holds the mutex when Dhara calls back into these ops. */
+#define NAND_BDL_LOCK(dev)   xSemaphoreTakeRecursive((dev)->mutex, portMAX_DELAY)
+#define NAND_BDL_UNLOCK(dev) xSemaphoreGiveRecursive((dev)->mutex)
+
 /**************************************************************************************
  **************************************************************************************
  * Block Device Layer interface implementation
  **************************************************************************************
  */
+
+static esp_err_t nand_flash_blockdev_read_locked(esp_blockdev_handle_t handle, uint8_t *dst_buf,
+                                                 uint64_t src_addr, size_t data_read_len)
+{
+    spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)handle->ctx;
+    uint32_t page_size = (uint32_t)handle->geometry.read_size;
+    uint32_t start_page = (uint32_t)(src_addr >> dev_handle->chip.log2_page_size);
+    uint32_t page_count = (uint32_t)(data_read_len >> dev_handle->chip.log2_page_size);
+    size_t offset = src_addr % page_size;
+
+    /* Single read: unaligned start or length not a multiple of page size */
+    if (offset != 0 || (data_read_len % page_size) != 0) {
+        return nand_read(dev_handle, start_page, offset, data_read_len, dst_buf);
+    }
+
+    esp_err_t res = ESP_OK;
+    for (uint32_t page_id = start_page; page_id < start_page + page_count; page_id++) {
+        res = nand_read(dev_handle, page_id, 0, page_size, dst_buf);
+        if (res != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to read page %" PRIu32, page_id);
+            return res;
+        }
+        dst_buf += page_size;
+    }
+    ESP_LOGV(TAG, "read - src_addr=0x%.16" PRIx64 ", size=0x%08zx, result=0x%08x", src_addr, data_read_len, res);
+    return res;
+}
 
 static esp_err_t nand_flash_blockdev_read(esp_blockdev_handle_t handle, uint8_t *dst_buf, size_t dst_buf_size, uint64_t src_addr, size_t data_read_len)
 {
@@ -40,41 +72,45 @@ static esp_err_t nand_flash_blockdev_read(esp_blockdev_handle_t handle, uint8_t 
         return ESP_ERR_INVALID_ARG;
     }
 
-    spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)handle->ctx;
-    uint32_t start_page = (uint32_t)(src_addr >> dev_handle->chip.log2_page_size);
-    uint32_t page_count = (uint32_t)(data_read_len >> dev_handle->chip.log2_page_size);
     size_t offset = src_addr % page_size;
-
-    /* Single read: unaligned start or length not a multiple of page size */
     if (offset != 0 || (data_read_len % page_size) != 0) {
         if (offset + data_read_len > page_size) {
             ESP_LOGE(TAG, "Read crosses page boundary: offset=%zu + len=%zu > page_size=%" PRIu32,
                      offset, data_read_len, page_size);
             return ESP_ERR_INVALID_ARG;
         }
-        if (src_addr + data_read_len > handle->geometry.disk_size) {
-            ESP_LOGE(TAG, "Read range exceeds device bounds");
-            return ESP_ERR_INVALID_SIZE;
-        }
-        return nand_read(dev_handle, start_page, offset, data_read_len, dst_buf);
     }
 
-    /* Multi-page read: page-aligned address and length */
     if (src_addr + data_read_len > handle->geometry.disk_size) {
         ESP_LOGE(TAG, "Read range exceeds device bounds");
         return ESP_ERR_INVALID_SIZE;
     }
 
+    spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)handle->ctx;
+    NAND_BDL_LOCK(dev_handle);
+    esp_err_t res = nand_flash_blockdev_read_locked(handle, dst_buf, src_addr, data_read_len);
+    NAND_BDL_UNLOCK(dev_handle);
+    return res;
+}
+
+static esp_err_t nand_flash_blockdev_write_locked(esp_blockdev_handle_t handle, const uint8_t *src_buf,
+                                                  uint64_t dst_addr, size_t data_write_len)
+{
+    spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)handle->ctx;
+    uint32_t page_size = (uint32_t)handle->geometry.write_size;
+    uint32_t start_page = (uint32_t)(dst_addr >> dev_handle->chip.log2_page_size);
+    uint32_t page_count = (uint32_t)(data_write_len >> dev_handle->chip.log2_page_size);
+
     esp_err_t res = ESP_OK;
     for (uint32_t page_id = start_page; page_id < start_page + page_count; page_id++) {
-        res = nand_read(dev_handle, page_id, 0, page_size, dst_buf);
+        res = nand_prog(dev_handle, page_id, src_buf);
         if (res != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to read page %" PRIu32, page_id);
+            ESP_LOGE(TAG, "Failed to write page %" PRIu32, page_id);
             return res;
         }
-        dst_buf += page_size;
+        src_buf += page_size;
     }
-    ESP_LOGV(TAG, "read - src_addr=0x%.16" PRIx64 ", size=0x%08zx, result=0x%08x", src_addr, data_read_len, res);
+    ESP_LOGV(TAG, "write - dst_addr=0x%.16" PRIx64 ", size=0x%08zx, result=0x%08x", dst_addr, data_write_len, res);
     return res;
 }
 
@@ -107,20 +143,29 @@ static esp_err_t nand_flash_blockdev_write(esp_blockdev_handle_t handle, const u
     }
 
     spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)handle->ctx;
-    uint32_t start_page = (uint32_t)(dst_addr >> dev_handle->chip.log2_page_size);
-    uint32_t page_count = (uint32_t)(data_write_len >> dev_handle->chip.log2_page_size);
-
-    esp_err_t res = ESP_OK;
-    for (uint32_t page_id = start_page; page_id < start_page + page_count; page_id++) {
-        res = nand_prog(dev_handle, page_id, src_buf);
-        if (res != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to write page %" PRIu32, page_id);
-            return res;
-        }
-        src_buf += page_size;
-    }
-    ESP_LOGV(TAG, "write - dst_addr=0x%.16" PRIx64 ", size=0x%08zx, result=0x%08x", dst_addr, data_write_len, res);
+    NAND_BDL_LOCK(dev_handle);
+    esp_err_t res = nand_flash_blockdev_write_locked(handle, src_buf, dst_addr, data_write_len);
+    NAND_BDL_UNLOCK(dev_handle);
     return res;
+}
+
+static esp_err_t nand_flash_blockdev_erase_locked(esp_blockdev_handle_t handle, uint64_t start_addr, size_t erase_len)
+{
+    spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)handle->ctx;
+    uint8_t log2_block_size = dev_handle->chip.log2_page_size + dev_handle->chip.log2_ppb;
+    uint32_t start_block = (uint32_t)(start_addr >> log2_block_size);
+    uint32_t num_blocks = (uint32_t)(erase_len >> log2_block_size);
+
+    esp_err_t ret = ESP_OK;
+    for (uint32_t block = start_block; block < (start_block + num_blocks); block++) {
+        ret = nand_erase_block(dev_handle, block);
+        if (ret) {
+            ESP_LOGE(TAG, "failed to erase block = %" PRIu32, block);
+            return ret;
+        }
+    }
+    ESP_LOGV(TAG, "erase - start_addr=0x%.16" PRIx64 ", size=0x%zx, result=0x%08x", start_addr, erase_len, ret);
+    return ret;
 }
 
 static esp_err_t nand_flash_blockdev_erase(esp_blockdev_handle_t handle, uint64_t start_addr, size_t erase_len)
@@ -146,18 +191,9 @@ static esp_err_t nand_flash_blockdev_erase(esp_blockdev_handle_t handle, uint64_
     }
 
     spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)handle->ctx;
-    uint8_t log2_block_size = dev_handle->chip.log2_page_size + dev_handle->chip.log2_ppb;
-    uint32_t start_block = (uint32_t)(start_addr >> log2_block_size);
-    uint32_t num_blocks = (uint32_t)(erase_len >> log2_block_size);
-    esp_err_t ret = ESP_OK;
-    for (uint32_t block = start_block; block < (start_block + num_blocks); block++) {
-        ret = nand_erase_block(dev_handle, block);
-        if (ret) {
-            ESP_LOGE(TAG, "failed to erase block = %" PRIu32, block);
-            break;
-        }
-    }
-    ESP_LOGV(TAG, "erase - start_addr=0x%.16" PRIx64 ", size=0x%zx, result=0x%08x", start_addr, erase_len, ret);
+    NAND_BDL_LOCK(dev_handle);
+    esp_err_t ret = nand_flash_blockdev_erase_locked(handle, start_addr, erase_len);
+    NAND_BDL_UNLOCK(dev_handle);
     return ret;
 }
 
@@ -166,12 +202,8 @@ static esp_err_t nand_flash_blockdev_sync_no_op(esp_blockdev_handle_t handle)
     return ESP_OK;
 }
 
-static esp_err_t nand_flash_blockdev_ioctl(esp_blockdev_handle_t handle, const uint8_t cmd, void *args)
+static esp_err_t nand_flash_blockdev_ioctl_locked(esp_blockdev_handle_t handle, const uint8_t cmd, void *args)
 {
-    if (args == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
     spi_nand_flash_device_t *dev = (spi_nand_flash_device_t *)handle->ctx;
 
     switch (cmd) {
@@ -182,6 +214,9 @@ static esp_err_t nand_flash_blockdev_ioctl(esp_blockdev_handle_t handle, const u
     }
 
     case ESP_BLOCKDEV_CMD_MARK_BAD_BLOCK: {
+        if (handle->device_flags.read_only) {
+            return ESP_ERR_NOT_SUPPORTED;
+        }
         uint32_t *block = (uint32_t *) args;
         esp_err_t ret = nand_mark_bad(dev, *block);
         return ret;
@@ -234,14 +269,41 @@ static esp_err_t nand_flash_blockdev_ioctl(esp_blockdev_handle_t handle, const u
     }
 
     case ESP_BLOCKDEV_CMD_COPY_PAGE: {
+        if (handle->device_flags.read_only) {
+            return ESP_ERR_NOT_SUPPORTED;
+        }
         esp_blockdev_cmd_arg_copy_page_t *copy_cmd = (esp_blockdev_cmd_arg_copy_page_t *)args;
         esp_err_t ret = nand_copy(dev, copy_cmd->src_page, copy_cmd->dst_page);
         return ret;
     }
 
+    case ESP_BLOCKDEV_CMD_GET_CHIP_SOURCE: {
+        spi_nand_chip_source_t *source = (spi_nand_chip_source_t *)args;
+        *source = dev->chip_source;
+        return ESP_OK;
+    }
+
+    case ESP_BLOCKDEV_CMD_GET_GENERIC_PROBE_REPORT: {
+#if !CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION
+        ESP_LOGW(TAG, "GET_GENERIC_PROBE_REPORT: generic chip detection not enabled");
+        return ESP_ERR_NOT_SUPPORTED;
+#else
+        /* With generic detection on, a live Flash BDL always has ONFI/KCONFIG source. */
+        memcpy(args, &dev->generic_report, sizeof(spi_nand_generic_probe_report_t));
+        return ESP_OK;
+#endif /* CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION */
+    }
+
     /* Full device scan for diagnostics; can be slow on large devices. Intended for debug/health checks only. */
     case ESP_BLOCKDEV_CMD_GET_ECC_STATS: {
         esp_blockdev_cmd_arg_ecc_stats_t *ecc_stats = (esp_blockdev_cmd_arg_ecc_stats_t *)args;
+
+        /* Generic path installs nand_ecc_decoder_unknown; every page would look like an ECC
+         * error. Refuse rather than return a false-positive health report. */
+        if (spi_nand_chip_source_is_generic(dev->chip_source)) {
+            ESP_LOGW(TAG, "GET_ECC_STATS not supported on generic chip detection (ECC STATUS unknown)");
+            return ESP_ERR_NOT_SUPPORTED;
+        }
 
         if (handle->geometry.write_size == 0) {
             return ESP_ERR_NOT_SUPPORTED;
@@ -261,12 +323,12 @@ static esp_err_t nand_flash_blockdev_ioctl(esp_blockdev_handle_t handle, const u
                     ESP_LOGE(TAG, "Failed to read ecc error for page=%" PRIu32, page);
                     return ret;
                 }
-                if (dev->chip.ecc_data.ecc_corrected_bits_status) {
+                if (dev->chip.ecc_data.ecc_corrected_bits_status != NAND_ECC_OK) {
                     ecc_err_total_count++;
                     if (dev->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
                         ecc_err_not_corrected_count++;
                         ESP_LOGD(TAG, "ecc error not corrected for page=%" PRIu32, page);
-                    } else if (nand_ecc_exceeds_data_refresh_threshold(dev)) {
+                    } else if (nand_ecc_exceeds_data_refresh_threshold(&dev->chip.ecc_data)) {
                         ecc_err_exceeding_threshold_count++;
                     }
                 }
@@ -284,6 +346,19 @@ static esp_err_t nand_flash_blockdev_ioctl(esp_blockdev_handle_t handle, const u
     }
 }
 
+static esp_err_t nand_flash_blockdev_ioctl(esp_blockdev_handle_t handle, const uint8_t cmd, void *args)
+{
+    if (args == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    spi_nand_flash_device_t *dev = (spi_nand_flash_device_t *)handle->ctx;
+    NAND_BDL_LOCK(dev);
+    esp_err_t ret = nand_flash_blockdev_ioctl_locked(handle, cmd, args);
+    NAND_BDL_UNLOCK(dev);
+    return ret;
+}
+
 static esp_err_t nand_flash_blockdev_release(esp_blockdev_handle_t handle)
 {
     esp_err_t res = ESP_OK;
@@ -291,13 +366,7 @@ static esp_err_t nand_flash_blockdev_release(esp_blockdev_handle_t handle)
 #ifdef CONFIG_IDF_TARGET_LINUX
     res = nand_emul_deinit(dev_handle);
 #endif
-    free(dev_handle->work_buffer);
-    free(dev_handle->read_buffer);
-    free(dev_handle->temp_buffer);
-    if (dev_handle->mutex) {
-        vSemaphoreDelete(dev_handle->mutex);
-    }
-    free(dev_handle);
+    nand_deinit_device(dev_handle);
     free(handle);
     return res;
 }
@@ -325,13 +394,7 @@ esp_err_t nand_flash_get_blockdev(spi_nand_flash_config_t *config, esp_blockdev_
 
     esp_blockdev_t *blockdev = (esp_blockdev_t *) heap_caps_calloc(1, sizeof(esp_blockdev_t), MALLOC_CAP_DEFAULT);
     if (blockdev == NULL) {
-        free(handle->work_buffer);
-        free(handle->read_buffer);
-        free(handle->temp_buffer);
-        if (handle->mutex) {
-            vSemaphoreDelete(handle->mutex);
-        }
-        free(handle);
+        nand_deinit_device(handle);
         return ESP_ERR_NO_MEM;
     }
     blockdev->ctx = (void *)handle;
@@ -340,6 +403,10 @@ esp_err_t nand_flash_get_blockdev(spi_nand_flash_config_t *config, esp_blockdev_
     blockdev->ops = &nand_flash_blockdev_ops;
 
     blockdev->device_flags.read_only = 0;
+#if CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION && !CONFIG_NAND_FLASH_GENERIC_WRITE_ERASE_ENABLE
+    /* Generic path is read-only unless WRITE_ERASE is explicitly enabled. */
+    blockdev->device_flags.read_only = spi_nand_chip_source_is_generic(handle->chip_source);
+#endif /* CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION && !CONFIG_NAND_FLASH_GENERIC_WRITE_ERASE_ENABLE */
     blockdev->device_flags.encrypted = 0;
     blockdev->device_flags.erase_before_write = 1;
     blockdev->device_flags.and_type_write = 1;

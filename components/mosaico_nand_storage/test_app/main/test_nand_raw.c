@@ -198,11 +198,12 @@ TEST_CASE("P0 factory bad-block scan", "[nand][raw][p0][auto]")
 TEST_CASE("P0 ECC status decoding", "[nand][raw][p0][auto]")
 {
     open_raw();
-    TEST_ASSERT_NOT_NULL(s_raw.flash->ecc_2bit_status_map);
-    TEST_ASSERT_EQUAL(NAND_ECC_OK, s_raw.flash->ecc_2bit_status_map[0]);
-    TEST_ASSERT_EQUAL(NAND_ECC_1_TO_4_BITS_CORRECTED, s_raw.flash->ecc_2bit_status_map[1]);
-    TEST_ASSERT_EQUAL(NAND_ECC_NOT_CORRECTED, s_raw.flash->ecc_2bit_status_map[2]);
-    TEST_ASSERT_EQUAL(NAND_ECC_5_TO_8_BITS_CORRECTED, s_raw.flash->ecc_2bit_status_map[3]);
+    TEST_ASSERT_NOT_NULL(s_raw.flash->ecc_decoder);
+    TEST_ASSERT_NOT_NULL(s_raw.flash->ecc_decoder->decode);
+    TEST_ASSERT_EQUAL(NAND_ECC_OK, s_raw.flash->ecc_decoder->decode(0U << 4));
+    TEST_ASSERT_EQUAL(NAND_ECC_1_TO_4_BITS_CORRECTED, s_raw.flash->ecc_decoder->decode(1U << 4));
+    TEST_ASSERT_EQUAL(NAND_ECC_NOT_CORRECTED, s_raw.flash->ecc_decoder->decode(2U << 4));
+    TEST_ASSERT_EQUAL(NAND_ECC_5_TO_8_BITS_CORRECTED, s_raw.flash->ecc_decoder->decode(3U << 4));
 }
 
 TEST_CASE("P0 program and erase failure reporting", "[nand][raw][p0][auto][destructive]")
@@ -237,6 +238,26 @@ TEST_CASE("P1 OOB spare-area read write", "[nand][raw][p1][auto][destructive]")
     TEST_ESP_OK(nand_test_load_page(&s_raw, page, &status, NULL));
     TEST_ESP_OK(nand_test_read_cache(&s_raw, (uint16_t)(s_raw.page_size + 8), actual, sizeof(actual)));
     TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, sizeof(expected));
+
+    const uint32_t torn_page = page + 1;
+    bool is_free = false;
+    TEST_ESP_OK(nand_wrap_is_free(s_raw.flash, torn_page, &is_free));
+    TEST_ASSERT_TRUE(is_free);
+
+    /* Simulate a torn power-cut program with non-0xFF main bytes while OOB markers remain 0xFF. */
+    const uint8_t partial[16] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0,
+                                 0xAA, 0x55, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+    TEST_ESP_OK(nand_test_program_segment(&s_raw, torn_page, 0, partial, sizeof(partial), &status));
+    TEST_ASSERT_EQUAL_HEX8(0, status & STAT_PROGRAM_FAILED);
+    TEST_ESP_OK(nand_wrap_is_free(s_raw.flash, torn_page, &is_free));
+    TEST_ASSERT_FALSE(is_free);
+
+    /* Trigger uncorrectable ECC on the same page while OOB markers remain 0xFF. */
+    const uint8_t corrupt[16] = {0xED, 0xCB, 0xA9, 0x87, 0x65, 0x43, 0x21, 0x0F,
+                                 0x55, 0xAA, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9};
+    TEST_ESP_OK(nand_test_program_segment(&s_raw, torn_page, 0, corrupt, sizeof(corrupt), &status));
+    TEST_ESP_OK(nand_wrap_is_free(s_raw.flash, torn_page, &is_free));
+    TEST_ASSERT_FALSE(is_free);
 }
 
 static uint32_t count_differences(const uint8_t *actual, const uint8_t *a, const uint8_t *b, size_t size)
@@ -270,8 +291,9 @@ TEST_CASE("P1 illegal repeated programming is detected or characterized", "[nand
         uint8_t status = 0;
         TEST_ESP_OK(nand_test_load_page(&s_raw, page, &status, NULL));
         TEST_ESP_OK(nand_test_read_cache(&s_raw, 0, actual, s_raw.page_size));
-        const uint8_t ecc = (uint8_t)(((status & STAT_ECC1) ? 2 : 0) | ((status & STAT_ECC0) ? 1 : 0));
-        const bool not_corrected = s_raw.flash->ecc_2bit_status_map[ecc] == NAND_ECC_NOT_CORRECTED;
+        const uint8_t ecc = (uint8_t)NAND_ECC_2BIT_FIELD(status);
+        const bool not_corrected = s_raw.flash->ecc_decoder && s_raw.flash->ecc_decoder->decode &&
+                                   (s_raw.flash->ecc_decoder->decode(status) == NAND_ECC_NOT_CORRECTED);
         uncorrectable += not_corrected;
         printf("repeat_program page=%" PRIu32 " same_data=%d second=%s status=0x%02x ecc=%u uncorrectable=%d "
                "diff_first=%" PRIu32 " diff_second=%" PRIu32 " diff_and=%" PRIu32 "\n",
@@ -398,4 +420,302 @@ TEST_CASE("P1 SPI clocks modes and DMA", "[nand][raw][p1][manual][destructive]")
             nand_test_raw_close(&s_raw);
         }
     }
+}
+
+static int cmp_u32(const void *a, const void *b)
+{
+    uint32_t va = *(const uint32_t *)a;
+    uint32_t vb = *(const uint32_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+TEST_CASE("P1 raw read timing and clock characterization", "[nand][raw][diag]")
+{
+    static const struct {
+        uint32_t clock_hz;
+        bool poll_short;
+    } configs[] = {
+        {40000000U, true},
+        {80000000U, true},
+        {80000000U, false},
+    };
+    enum { SAMPLE_PAGES = 128U, CRC_PAGES = 256U };
+    uint32_t *trd_us = calloc(SAMPLE_PAGES, sizeof(uint32_t));
+    uint32_t *crc40 = calloc(CRC_PAGES, sizeof(uint32_t));
+    TEST_ASSERT_NOT_NULL(trd_us);
+    TEST_ASSERT_NOT_NULL(crc40);
+
+    for (size_t c = 0; c < sizeof(configs) / sizeof(configs[0]); ++c) {
+        TEST_ESP_OK(nand_test_raw_open(&s_raw, configs[c].clock_hz, SPI_NAND_IO_MODE_QIO, configs[c].poll_short));
+        int actual_khz = 0;
+        TEST_ESP_OK(spi_device_get_actual_freq(s_raw.spi, &actual_khz));
+        printf("diag_chip name=%s mid=0x%02x did=0x%04x blocks=%" PRIu32 " page=%" PRIu32 " ppb=%" PRIu32
+               " read_delay_us=%" PRIu32 " prog_delay_us=%" PRIu32 " erase_delay_us=%" PRIu32
+               " flags=0x%" PRIx32 " qio_dummy=%u req_hz=%" PRIu32 " actual_khz=%d poll_short=%d\n",
+               nand_test_chip_name(&s_raw), nand_test_manufacturer_id(&s_raw), nand_test_device_id(&s_raw),
+               s_raw.block_count, s_raw.page_size, s_raw.pages_per_block,
+               s_raw.flash->chip.read_page_delay_us, s_raw.flash->chip.program_page_delay_us,
+               s_raw.flash->chip.erase_block_delay_us, s_raw.flash->chip.flags,
+               (unsigned)s_raw.flash->qio_dummy_cycles, configs[c].clock_hz, actual_khz, configs[c].poll_short);
+
+        uint8_t *buf = heap_caps_aligned_alloc(64, s_raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        TEST_ASSERT_NOT_NULL(buf);
+
+        uint64_t trd_sum = 0;
+        for (uint32_t i = 0; i < SAMPLE_PAGES; ++i) {
+            uint8_t st = 0;
+            uint32_t dt = 0;
+            TEST_ESP_OK(nand_test_load_page(&s_raw, i, &st, &dt));
+            trd_us[i] = dt;
+            trd_sum += dt;
+        }
+        qsort(trd_us, SAMPLE_PAGES, sizeof(trd_us[0]), cmp_u32);
+
+        int64_t t0 = esp_timer_get_time();
+        for (uint32_t i = 0; i < SAMPLE_PAGES; ++i) {
+            esp_err_t err = nand_wrap_read(s_raw.flash, i, 0, 132, buf);
+            TEST_ASSERT_TRUE(err == ESP_OK || err == ESP_FAIL);
+        }
+        int64_t meta_total_us = esp_timer_get_time() - t0;
+
+        t0 = esp_timer_get_time();
+        for (uint32_t i = 0; i < SAMPLE_PAGES; ++i) {
+            esp_err_t err = nand_wrap_read(s_raw.flash, i, 0, s_raw.page_size, buf);
+            TEST_ASSERT_TRUE(err == ESP_OK || err == ESP_FAIL);
+        }
+        int64_t page_total_us = esp_timer_get_time() - t0;
+
+        TEST_ESP_OK(nand_test_load_page(&s_raw, 0, NULL, NULL));
+        t0 = esp_timer_get_time();
+        for (uint32_t i = 0; i < SAMPLE_PAGES; ++i) TEST_ESP_OK(nand_test_read_cache(&s_raw, 0, buf, 132));
+        int64_t cache132_total_us = esp_timer_get_time() - t0;
+
+        t0 = esp_timer_get_time();
+        for (uint32_t i = 0; i < SAMPLE_PAGES; ++i) TEST_ESP_OK(nand_test_read_cache(&s_raw, 0, buf, s_raw.page_size));
+        int64_t cache2k_total_us = esp_timer_get_time() - t0;
+        uint32_t crc_intr = nand_test_crc32(buf, s_raw.page_size);
+
+        printf("diag_raw clock_hz=%" PRIu32 " poll=%d trd_min=%" PRIu32 " trd_avg=%.1f trd_p95=%" PRIu32
+               " trd_max=%" PRIu32 " drv_meta132_us=%.1f drv_page2k_us=%.1f drv_page2k_kib_s=%.1f"
+               " cache132_us=%.1f cache2k_us=%.1f\n",
+               configs[c].clock_hz, configs[c].poll_short, trd_us[0], (double)trd_sum / SAMPLE_PAGES,
+               trd_us[(SAMPLE_PAGES * 95U) / 100U], trd_us[SAMPLE_PAGES - 1U],
+               (double)meta_total_us / SAMPLE_PAGES, (double)page_total_us / SAMPLE_PAGES,
+               (double)SAMPLE_PAGES * s_raw.page_size * 1000000.0 / page_total_us / 1024.0,
+               (double)cache132_total_us / SAMPLE_PAGES, (double)cache2k_total_us / SAMPLE_PAGES);
+
+        if (c == 1) {
+            static const uint32_t wait_delays[] = {0, 100, 130, 150, 200, 250};
+            enum { MATRIX_PAGES = 32U };
+            for (int early_poll = 0; early_poll <= 1; ++early_poll) {
+                for (size_t d = 0; d < sizeof(wait_delays) / sizeof(wait_delays[0]); ++d) {
+                    uint64_t sum_us = 0, sum_polls = 0;
+                    for (uint32_t i = 0; i < MATRIX_PAGES; ++i) {
+                        uint8_t st = 0;
+                        uint32_t polls = 0;
+                        int64_t wt0 = esp_timer_get_time();
+                        TEST_ESP_OK(spi_nand_read_page(s_raw.flash, i));
+                        if (early_poll) TEST_ESP_OK(spi_nand_read_register(s_raw.flash, REG_STATUS, &st));
+                        if (wait_delays[d] > 0) esp_rom_delay_us(wait_delays[d]);
+                        do {
+                            TEST_ESP_OK(spi_nand_read_register(s_raw.flash, REG_STATUS, &st));
+                            ++polls;
+                            if (!(st & STAT_BUSY)) break;
+                            esp_rom_delay_us(5);
+                        } while (esp_timer_get_time() - wt0 < 20000);
+                        TEST_ASSERT_EQUAL_HEX8(0, st & STAT_BUSY);
+                        sum_us += (uint64_t)(esp_timer_get_time() - wt0);
+                        sum_polls += polls;
+                    }
+                    printf("diag_wait_matrix early=%d delay=%" PRIu32 " avg_us=%.1f avg_polls=%.2f\n",
+                           early_poll, wait_delays[d], (double)sum_us / MATRIX_PAGES, (double)sum_polls / MATRIX_PAGES);
+                }
+            }
+
+            TEST_ESP_OK(nand_test_load_page(&s_raw, 0, NULL, NULL));
+            spi_transaction_ext_t ext = {
+                .base = {
+                    .flags = SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_DUMMY |
+                             SPI_TRANS_MODE_QIO | SPI_TRANS_MULTILINE_ADDR | SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL,
+                    .cmd = 0xEB,
+                    .addr = 0,
+                    .rxlength = s_raw.page_size * 8U,
+                    .rx_buffer = buf,
+                },
+                .address_bits = 16,
+                .command_bits = 8,
+                .dummy_bits = s_raw.flash->qio_dummy_cycles,
+            };
+            t0 = esp_timer_get_time();
+            for (uint32_t i = 0; i < SAMPLE_PAGES; ++i) {
+                TEST_ESP_OK(spi_device_polling_transmit(s_raw.spi, (spi_transaction_t *)&ext));
+            }
+            int64_t poll_2k_us = esp_timer_get_time() - t0;
+            uint32_t crc_poll = nand_test_crc32(buf, s_raw.page_size);
+
+            ext.base.rxlength = 192U * 8U;
+            t0 = esp_timer_get_time();
+            for (uint32_t i = 0; i < SAMPLE_PAGES; ++i) {
+                TEST_ESP_OK(spi_device_polling_transmit(s_raw.spi, (spi_transaction_t *)&ext));
+            }
+            int64_t poll_132_us = esp_timer_get_time() - t0;
+            printf("diag_spi_poll clk=80M poll_2k_us=%.1f poll_132_us=%.1f crc_match=%d\n",
+                   (double)poll_2k_us / SAMPLE_PAGES, (double)poll_132_us / SAMPLE_PAGES, crc_poll == crc_intr);
+            TEST_ASSERT_EQUAL_HEX32(crc_intr, crc_poll);
+        }
+
+        if (c == 0 || c == 1) {
+            uint32_t ecc_errs = 0;
+            for (uint32_t i = 0; i < CRC_PAGES; ++i) {
+                esp_err_t err = nand_wrap_read(s_raw.flash, i, 0, s_raw.page_size, buf);
+                if (err != ESP_OK) {
+                    ++ecc_errs;
+                    memset(buf, 0xEE, s_raw.page_size);
+                }
+                uint32_t crc = nand_test_crc32(buf, s_raw.page_size);
+                if (c == 0) {
+                    crc40[i] = crc;
+                } else {
+                    if (crc40[i] != crc) {
+                        printf("CRC_MISMATCH page=%" PRIu32 " crc40=0x%08" PRIx32 " crc80=0x%08" PRIx32 "\n",
+                               i, crc40[i], crc);
+                        TEST_FAIL_MESSAGE("80 MHz QIO read CRC mismatch vs 40 MHz");
+                    }
+                }
+            }
+            printf("diag_crc clock_hz=%" PRIu32 " pages=%u ecc_or_read_errs=%" PRIu32 "\n",
+                   configs[c].clock_hz, CRC_PAGES, ecc_errs);
+            TEST_ASSERT_EQUAL_UINT32(0, ecc_errs);
+        }
+
+        if (c == 0) {
+            uint32_t bad_count = 0;
+            for (uint32_t blk = 0; blk < s_raw.block_count; ++blk) {
+                bool bad = false;
+                TEST_ESP_OK(nand_wrap_is_bad(s_raw.flash, blk, &bad));
+                if (bad) ++bad_count;
+            }
+            printf("diag_bad_blocks=%" PRIu32 " of %" PRIu32 "\n", bad_count, s_raw.block_count);
+        }
+
+        free(buf);
+        nand_test_raw_close(&s_raw);
+    }
+
+    free(crc40);
+    free(trd_us);
+}
+
+TEST_CASE("P1 raw program erase copy timing", "[nand][raw][perf][destructive]")
+{
+    TEST_ESP_OK(nand_test_raw_open(&s_raw, 80000000U, SPI_NAND_IO_MODE_QIO, true));
+    uint32_t blk_a = 0, blk_b = 0;
+    adjacent_good_blocks(&blk_a, &blk_b);
+
+    uint8_t *tx = heap_caps_aligned_alloc(64, s_raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    uint8_t *rx = heap_caps_aligned_alloc(64, s_raw.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    uint8_t *oob_marker = heap_caps_aligned_alloc(64, 64, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    TEST_ASSERT_NOT_NULL(tx);
+    TEST_ASSERT_NOT_NULL(rx);
+    TEST_ASSERT_NOT_NULL(oob_marker);
+
+    enum { ERASE_RUNS = 4U, PROG_PAGES = 32U };
+    int64_t t0 = esp_timer_get_time();
+    for (uint32_t i = 0; i < ERASE_RUNS; ++i) TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, blk_a));
+    int64_t drv_erase_us = (esp_timer_get_time() - t0) / ERASE_RUNS;
+
+    uint64_t raw_tbers_sum = 0;
+    for (uint32_t i = 0; i < ERASE_RUNS; ++i) {
+        int64_t e0 = esp_timer_get_time();
+        TEST_ESP_OK(spi_nand_write_enable(s_raw.flash));
+        TEST_ESP_OK(spi_nand_erase_block(s_raw.flash, blk_a * s_raw.pages_per_block));
+        uint8_t st = 0;
+        TEST_ESP_OK(nand_test_wait_ready(&s_raw, 100000U, &st, NULL));
+        TEST_ASSERT_EQUAL_HEX8(0, st & STAT_ERASE_FAILED);
+        raw_tbers_sum += (uint64_t)(esp_timer_get_time() - e0);
+    }
+    int64_t raw_tbers_us = (int64_t)(raw_tbers_sum / ERASE_RUNS);
+
+    uint32_t base_a = blk_a * s_raw.pages_per_block;
+    TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, blk_a));
+    t0 = esp_timer_get_time();
+    for (uint32_t i = 0; i < PROG_PAGES; ++i) {
+        nand_test_fill_random(tx, s_raw.page_size, 0x70000000U + i);
+        TEST_ESP_OK(nand_wrap_prog(s_raw.flash, base_a + i, tx));
+    }
+    int64_t drv_prog_total_us = esp_timer_get_time() - t0;
+
+    TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, blk_a));
+    static const uint8_t dirty[4] = {0xAA, 0x55, 0xAA, 0x55};
+    memcpy(oob_marker, dirty, 4);
+    TEST_ESP_OK(spi_nand_program_load(s_raw.flash, oob_marker, (uint16_t)s_raw.page_size, 4));
+
+    const uint8_t used_markers[4] = {0xFF, 0xFF, 0x00, 0x00};
+    uint64_t raw_tprog_sum = 0;
+    t0 = esp_timer_get_time();
+    for (uint32_t i = 0; i < PROG_PAGES; ++i) {
+        nand_test_fill_random(tx, s_raw.page_size, 0x80000000U + i);
+        TEST_ESP_OK(spi_nand_write_enable(s_raw.flash));
+        spi_nand_transaction_t load_main = {
+            .command = 0x32,
+            .address_bytes = 2,
+            .address = 0,
+            .mosi_len = s_raw.page_size,
+            .mosi_data = tx,
+            .flags = SPI_TRANS_MODE_QIO | SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL,
+        };
+        TEST_ESP_OK(spi_nand_execute_transaction(s_raw.flash, &load_main));
+        memcpy(oob_marker, used_markers, 4);
+        TEST_ESP_OK(spi_nand_program_load(s_raw.flash, oob_marker, (uint16_t)s_raw.page_size, 4));
+        int64_t p0 = esp_timer_get_time();
+        TEST_ESP_OK(spi_nand_program_execute(s_raw.flash, base_a + i));
+        uint8_t st = 0;
+        TEST_ESP_OK(nand_test_wait_ready(&s_raw, 100000U, &st, NULL));
+        TEST_ASSERT_EQUAL_HEX8(0, st & STAT_PROGRAM_FAILED);
+        raw_tprog_sum += (uint64_t)(esp_timer_get_time() - p0);
+    }
+    int64_t fast_prog_total_us = esp_timer_get_time() - t0;
+
+    for (uint32_t i = 0; i < PROG_PAGES; ++i) {
+        nand_test_fill_random(tx, s_raw.page_size, 0x80000000U + i);
+        TEST_ESP_OK(nand_wrap_read(s_raw.flash, base_a + i, 0, s_raw.page_size, rx));
+        TEST_ASSERT_EQUAL(NAND_ECC_OK, nand_test_ecc_status(&s_raw));
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(tx, rx, s_raw.page_size);
+    }
+
+    uint8_t oob[16] = {0};
+    TEST_ESP_OK(nand_test_load_page(&s_raw, base_a, NULL, NULL));
+    TEST_ESP_OK(nand_test_read_cache(&s_raw, (uint16_t)s_raw.page_size, oob, sizeof(oob)));
+    bool oob_clean = memcmp(oob, used_markers, 4) == 0 && oob[4] == 0xFF && oob[5] == 0xFF && oob[6] == 0xFF && oob[7] == 0xFF;
+    printf("perf_oob0: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+           oob[0], oob[1], oob[2], oob[3], oob[4], oob[5], oob[6], oob[7]);
+    TEST_ASSERT_TRUE(oob_clean);
+
+    uint32_t base_b = blk_b * s_raw.pages_per_block;
+    TEST_ESP_OK(nand_wrap_erase_block(s_raw.flash, blk_b));
+    t0 = esp_timer_get_time();
+    for (uint32_t i = 0; i < PROG_PAGES; ++i) TEST_ESP_OK(nand_wrap_copy(s_raw.flash, base_a + i, base_b + i));
+    int64_t drv_copy_total_us = esp_timer_get_time() - t0;
+
+    for (uint32_t i = 0; i < PROG_PAGES; ++i) {
+        nand_test_fill_random(tx, s_raw.page_size, 0x80000000U + i);
+        TEST_ESP_OK(nand_wrap_read(s_raw.flash, base_b + i, 0, s_raw.page_size, rx));
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(tx, rx, s_raw.page_size);
+    }
+
+    double drv_prog_us = (double)drv_prog_total_us / PROG_PAGES;
+    double fast_prog_us = (double)fast_prog_total_us / PROG_PAGES;
+    printf("perf_raw_wr drv_erase_us=%" PRId64 " raw_tbers_us=%" PRId64
+           " drv_prog_us=%.1f drv_prog_kib_s=%.1f fast_prog_us=%.1f raw_tprog_us=%.1f"
+           " fast_prog_kib_s=%.1f drv_copy_us=%.1f oob_clean=%d\n",
+           drv_erase_us, raw_tbers_us, drv_prog_us,
+           (double)PROG_PAGES * s_raw.page_size * 1000000.0 / drv_prog_total_us / 1024.0,
+           fast_prog_us, (double)raw_tprog_sum / PROG_PAGES,
+           (double)PROG_PAGES * s_raw.page_size * 1000000.0 / fast_prog_total_us / 1024.0,
+           (double)drv_copy_total_us / PROG_PAGES, oob_clean);
+
+    free(oob_marker);
+    free(rx);
+    free(tx);
+    nand_test_raw_close(&s_raw);
 }

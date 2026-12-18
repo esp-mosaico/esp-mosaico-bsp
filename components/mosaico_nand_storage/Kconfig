@@ -19,23 +19,16 @@ menu "Mosaico NAND storage"
 
         config MOSAICO_NAND_STORAGE_READ_CACHE_KIB
             int "Logical read cache in PSRAM (KiB, 0 disables)"
-            range 0 128
+            range 0 2048
             default 128
             help
-                Write-through cache. Writes/erase invalidate affected pages;
-                sync, ioctl and errors invalidate all cached pages.
+                Write-through 4-way set-associative cache. Writes/erase invalidate
+                affected pages; sync preserves valid cache on success and invalidates
+                all cached pages on errors or ioctl.
                 Allocation failure falls back to uncached reads.
 
         config MOSAICO_NAND_STORAGE_POLL_SHORT
             bool "Poll short page-load and READY commands"
             default y
-
-        config MOSAICO_NAND_STORAGE_RECLAIM
-            bool "Enable explicit post-commit reclamation"
-            default y
-            help
-                Call maintenance after committed changes with all files and
-                directories closed. Traversal and TRIM hold the VFS lock;
-                a cold sweep can take seconds. Geometry and ECC are unchanged.
     endif
 endmenu

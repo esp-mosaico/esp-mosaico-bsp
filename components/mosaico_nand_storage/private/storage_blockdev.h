@@ -18,9 +18,3 @@ void storage_blockdev_clear_error(void);
 esp_err_t storage_blockdev_media_error(void);
 /* Changes before every attempted mutation, including external VFS writes. */
 uint32_t storage_blockdev_generation(void);
-
-/* Called only under the filesystem lock, after all handles are closed and its
- * root is durable. live is a complete bitset including metadata and orphans.
- * Completes one candidate sweep, cooperating with the scheduler during IO. */
-esp_err_t storage_blockdev_reclaim(esp_blockdev_handle_t dev, const uint8_t *live,
-                                   uint32_t pages, uint32_t *examined, uint32_t *discarded);

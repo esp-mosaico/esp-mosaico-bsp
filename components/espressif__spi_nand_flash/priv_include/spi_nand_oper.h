@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * SPDX-FileContributor: 2015-2023 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileContributor: 2015-2026 Espressif Systems (Shanghai) CO LTD
  */
 
 #pragma once
@@ -39,6 +39,8 @@ typedef struct spi_nand_transaction_t spi_nand_transaction_t;
 #define CMD_PROGRAM_EXECUTE 0x10
 #define CMD_PROGRAM_LOAD    0x84
 #define CMD_PROGRAM_LOAD_X4 0x34
+#define CMD_PROGRAM_LOAD_RESET    0x02
+#define CMD_PROGRAM_LOAD_X4_RESET 0x32
 #define CMD_READ_FAST       0x0B
 #define CMD_READ_X2         0x3B
 #define CMD_READ_X4         0x6B
@@ -50,15 +52,10 @@ typedef struct spi_nand_transaction_t spi_nand_transaction_t;
 #define REG_CONFIG          0xB0
 #define REG_STATUS          0xC0
 
-#define CFG_ECC_ENABLE      (1 << 4)
-
 #define STAT_BUSY           (1 << 0)
 #define STAT_WRITE_ENABLED  (1 << 1)
 #define STAT_ERASE_FAILED   (1 << 2)
 #define STAT_PROGRAM_FAILED (1 << 3)
-#define STAT_ECC0           (1 << 4)
-#define STAT_ECC1           (1 << 5)
-#define STAT_ECC2           (1 << 6)
 
 size_t spi_nand_get_dma_alignment(void);
 esp_err_t spi_nand_execute_transaction(spi_nand_flash_device_t *handle, spi_nand_transaction_t *transaction);
@@ -73,6 +70,9 @@ esp_err_t spi_nand_read(spi_nand_flash_device_t *handle, uint8_t *data, uint16_t
 esp_err_t spi_nand_program_execute(spi_nand_flash_device_t *handle, uint32_t page);
 esp_err_t spi_nand_program_load(spi_nand_flash_device_t *handle, const uint8_t *data, uint16_t column, uint16_t length);
 esp_err_t spi_nand_erase_block(spi_nand_flash_device_t *handle, uint32_t page);
+
+/** Single-I/O cache read (used for ONFI probe and generic chips). */
+esp_err_t spi_nand_read_sio(spi_nand_flash_device_t *handle, uint8_t *data, uint16_t column, uint16_t length);
 
 #ifdef __cplusplus
 }

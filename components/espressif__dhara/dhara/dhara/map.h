@@ -37,6 +37,9 @@ typedef uint32_t dhara_sector_t;
 /* This sector value is reserved */
 #define DHARA_SECTOR_NONE   0xffffffff
 
+/* Sentinel for uncached logical sector in the optional L2P RAM table. */
+#define DHARA_L2P_UNKNOWN   ((dhara_page_t)0xfffffffe)
+
 /* Depth of the radix tree (one level per bit of dhara_sector_t). */
 #define DHARA_RADIX_DEPTH   (sizeof(dhara_sector_t) << 3)
 
@@ -57,6 +60,11 @@ struct dhara_map {
     dhara_page_t    prev_root;                    /* journal root when path was traced */
     uint8_t         prev_epoch;                   /* journal epoch when path was traced */
 #endif /* CONFIG_DHARA_MAP_PATH_CACHE */
+
+    void            *l2p;                         /* optional L2P table (2B or 4B entries) */
+    dhara_sector_t  l2p_cap;
+    uint16_t        l2p16_unknown;                /* sentinel checkpoint page for 2B mode */
+    uint8_t         l2p_entry_bytes;              /* 2 or 4 when l2p != NULL */
 };
 
 /* Initialize a map. You need to supply a buffer for page metadata, and
@@ -69,6 +77,14 @@ struct dhara_map {
  */
 void dhara_map_init(struct dhara_map *m, const struct dhara_nand *n,
                     uint8_t *page_buf, uint8_t gc_ratio);
+
+/* Attach an optional L2P lookup table of capacity entries (NULL disables).
+ * entry_bytes must be 4 (dhara_page_t) or 2 (compact uint16_t for <= 65536 pages).
+ */
+void dhara_map_set_l2p_cache(struct dhara_map *m,
+                             void *l2p,
+                             dhara_sector_t capacity,
+                             uint8_t entry_bytes);
 
 /* Recover stored state, if possible. If there is no valid stored state
  * on the chip, -1 is returned, and an empty map is initialized.
@@ -135,5 +151,11 @@ int dhara_map_sync(struct dhara_map *m, dhara_error_t *err);
  * automatically and is interleaved with other operations.
  */
 int dhara_map_gc(struct dhara_map *m, dhara_error_t *err);
+
+/* Relocate all live user pages in physical block b to the journal head,
+ * making checkpoint metapages in b unreachable from the radix tree.
+ */
+int dhara_map_refresh_block(struct dhara_map *m, dhara_block_t b,
+                            dhara_error_t *err);
 
 #endif
