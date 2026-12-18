@@ -20,7 +20,7 @@
 #include <inttypes.h>
 #include <dirent.h>
 #include <sys/dirent.h>
-#include <sys/errno.h>
+#include <errno.h>
 #include <sys/fcntl.h>
 #include <sys/lock.h>
 #include <sys/param.h>
@@ -304,13 +304,17 @@ esp_err_t format_from_efs(esp_littlefs_t *efs)
 
 void get_total_and_used_bytes(esp_littlefs_t *efs, size_t *total_bytes, size_t *used_bytes) {
     sem_take(efs);
-    size_t total_bytes_local = efs->cfg.block_size * efs->fs->block_count;
-    if(total_bytes) *total_bytes = total_bytes_local;
+    uint64_t total_bytes_local = (uint64_t)efs->cfg.block_size * efs->fs->block_count;
+    if(total_bytes) *total_bytes = total_bytes_local > SIZE_MAX ? SIZE_MAX : (size_t)total_bytes_local;
 
     /* lfs_fs_size may return a size larger than the actual filesystem size.
      * https://github.com/littlefs-project/littlefs/blob/9c7e232086f865cff0bb96fe753deb66431d91fd/lfs.h#L658
      */
-    if(used_bytes) *used_bytes = MIN(total_bytes_local, efs->cfg.block_size * lfs_fs_size(efs->fs));
+    if(used_bytes) {
+        uint64_t used_bytes_local = (uint64_t)efs->cfg.block_size * lfs_fs_size(efs->fs);
+        used_bytes_local = MIN(total_bytes_local, used_bytes_local);
+        *used_bytes = used_bytes_local > SIZE_MAX ? SIZE_MAX : (size_t)used_bytes_local;
+    }
     sem_give(efs);
 }
 
@@ -469,7 +473,7 @@ esp_err_t esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t * conf)
 
     strlcat(_efs[index]->base_path, conf->base_path, ESP_VFS_PATH_MAX + 1);
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
-    int flags = ESP_VFS_FLAG_CONTEXT_PTR | ESP_VFS_FLAG_STATIC;
+    int flags = ESP_VFS_FLAG_CONTEXT_PTR | ESP_VFS_FLAG_STATIC; 
     if (conf->read_only) {
         flags |= ESP_VFS_FLAG_READONLY_FS;
     }
@@ -1804,6 +1808,20 @@ static uint32_t compute_hash(const char * path) {
     return hash;
 }
 
+/**
+ * @brief Looks up the open file record for a littlefs-local file descriptor.
+ * @param[in] efs file system context
+ * @param[in] fd file descriptor
+ * @returns the file record, or NULL if fd is out of range or not open.
+ * @warning This must be called with lock taken
+ */
+static vfs_littlefs_file_t *esp_littlefs_get_file(esp_littlefs_t *efs, int fd) {
+    if((uint32_t)fd >= efs->cache_size) {
+        return NULL;
+    }
+    return efs->cache[fd];
+}
+
 #ifdef CONFIG_VFS_SUPPORT_DIR
 /**
  * @brief finds an open file descriptor by file name.
@@ -1977,13 +1995,13 @@ static ssize_t vfs_littlefs_write(void* ctx, int fd, const void * data, size_t s
     vfs_littlefs_file_t *file = NULL;
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
     res = lfs_file_write(efs->fs, &file->file, data, size);
 #ifdef CONFIG_LITTLEFS_FLUSH_FILE_EVERY_WRITE
     if(res > 0) {
@@ -2013,13 +2031,13 @@ static ssize_t vfs_littlefs_read(void* ctx, int fd, void * dst, size_t size) {
     vfs_littlefs_file_t *file = NULL;
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
     res = lfs_file_read(efs->fs, &file->file, dst, size);
     sem_give(efs);
 
@@ -2045,14 +2063,13 @@ static ssize_t vfs_littlefs_pwrite(void *ctx, int fd, const void *src, size_t si
     vfs_littlefs_file_t *file = NULL;
 
     sem_take(efs);
-    if ((uint32_t)fd > efs->cache_size)
-    {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
 
     off_t old_offset = lfs_file_seek(efs->fs, &file->file, 0, SEEK_CUR);
     if (old_offset < (off_t)0)
@@ -2103,14 +2120,13 @@ static ssize_t vfs_littlefs_pread(void *ctx, int fd, void *dst, size_t size, off
     vfs_littlefs_file_t *file = NULL;
 
     sem_take(efs);
-    if ((uint32_t)fd > efs->cache_size)
-    {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
 
     off_t old_offset = lfs_file_seek(efs->fs, &file->file, 0, SEEK_CUR);
     if (old_offset < (off_t)0)
@@ -2160,14 +2176,13 @@ static int vfs_littlefs_close(void* ctx, int fd) {
     vfs_littlefs_file_t *file = NULL;
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-
-    file = efs->cache[fd];
 
 #if CONFIG_LITTLEFS_OPEN_DIR
     if ((file->file.flags & O_DIRECTORY) == 0) {
@@ -2178,7 +2193,6 @@ static int vfs_littlefs_close(void* ctx, int fd) {
     res = lfs_file_close(efs->fs, &file->file);
     if(res < 0){
         errno = lfs_errno_remap(res);
-        sem_give(efs);
 #ifndef CONFIG_LITTLEFS_USE_ONLY_HASH
         ESP_LOGV(ESP_LITTLEFS_TAG, "Failed to close file \"%s\". Error %s (%d)",
                 file->path, esp_littlefs_errno(res), res);
@@ -2186,6 +2200,10 @@ static int vfs_littlefs_close(void* ctx, int fd) {
         ESP_LOGV(ESP_LITTLEFS_TAG, "Failed to close Fd %d. Error %s (%d)",
                 fd, esp_littlefs_errno(res), res);
 #endif
+        /* lfs_file_close() has released the file even on error, and the VFS
+         * has already dropped this fd, so free our record to avoid a leak. */
+        esp_littlefs_free_fd(efs, fd);
+        sem_give(efs);
         return -1;
     }
     // TODO: update directory containing file's mtime.
@@ -2217,13 +2235,13 @@ static off_t vfs_littlefs_lseek(void* ctx, int fd, off_t offset, int mode) {
     }
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
     res = lfs_file_seek(efs->fs, &file->file, offset, whence);
     sem_give(efs);
 
@@ -2250,13 +2268,13 @@ static int vfs_littlefs_fsync(void* ctx, int fd)
 
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
     res = esp_littlefs_file_sync(efs, file);
     sem_give(efs);
 
@@ -2285,13 +2303,13 @@ static int vfs_littlefs_fstat(void* ctx, int fd, struct stat * st) {
     st->st_blksize = efs->cfg.block_size;
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD must be <%d.", efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
     res = lfs_stat(efs->fs, file->path, &info);
     if (res < 0) {
         errno = lfs_errno_remap(res);
@@ -2549,7 +2567,7 @@ static int vfs_littlefs_readdir_r(void* ctx, DIR* pdir,
 #else
         ESP_LOGV(ESP_LITTLEFS_TAG, "Failed to readdir \"%s\". Error %d", dir->path, res);
 #endif
-        return -1;
+        return lfs_errno_remap(res);
     }
 
     if(info.type == LFS_TYPE_REG) {
@@ -2674,14 +2692,13 @@ static ssize_t vfs_littlefs_truncate( void *ctx, const char *path, off_t size )
     int fd = vfs_littlefs_open( ctx, path, LFS_O_RDWR, 438 );
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size)
-    {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
     res = lfs_file_truncate( efs->fs, &file->file, size );
     sem_give(efs);
 
@@ -2713,13 +2730,13 @@ static int vfs_littlefs_ftruncate(void *ctx, int fd, off_t size)
     vfs_littlefs_file_t *file = NULL;
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-    file = efs->cache[fd];
     res = lfs_file_truncate( efs->fs, &file->file, size );
     sem_give(efs);
 
@@ -2913,21 +2930,14 @@ static int vfs_littlefs_fcntl(void* ctx, int fd, int cmd, int arg)
     const uint32_t flags_mask = LFS_O_WRONLY | LFS_O_RDONLY | LFS_O_RDWR;
 
     sem_take(efs);
-    if((uint32_t)fd > efs->cache_size) {
+    file = esp_littlefs_get_file(efs, fd);
+    if(file == NULL) {
         sem_give(efs);
-        ESP_LOGE(ESP_LITTLEFS_TAG, "FD %d must be <%d.", fd, efs->cache_size);
+        ESP_LOGE(ESP_LITTLEFS_TAG, "Invalid FD %d.", fd);
         errno = EBADF;
         return -1;
     }
-
-    file = efs->cache[fd];
-    if (file) {
-        lfs_file = &efs->cache[fd]->file;
-    } else {
-        sem_give(efs);
-        errno = EBADF;
-        return -1;
-    }
+    lfs_file = &file->file;
 
     if (cmd == F_GETFL) {
         if ((lfs_file->flags & flags_mask) == LFS_O_WRONLY) {
@@ -2961,43 +2971,3 @@ static int vfs_littlefs_fcntl(void* ctx, int fd, int cmd, int arg)
 
     return result;
 }
-
-/* Mosaico local extension: execute under the existing VFS lock. */
-#if ESP_LITTLEFS_HAS_BLOCKDEV
-#include "mosaico_littlefs_extension.h"
-esp_err_t mosaico_littlefs_with_fs(esp_blockdev_handle_t dev, mosaico_littlefs_fn fn, void *ctx)
-{
-    if (!fn) return ESP_ERR_INVALID_ARG;
-    int index;
-    esp_err_t err = esp_littlefs_by_blockdev(dev, &index);
-    if (err != ESP_OK) return err;
-    esp_littlefs_t *efs = _efs[index];
-    if (!sem_take(efs)) return ESP_ERR_INVALID_STATE;
-    /* Formatting/unmounting is excluded by the caller's storage reservation.
-     * The callback checks ALL open LittleFS handles, including directories. */
-    err = !efs->fs || efs->read_only ? ESP_ERR_INVALID_STATE : fn(efs->fs, dev, ctx);
-    sem_give(efs);
-    return err;
-}
-#endif
-
-
-#if ESP_LITTLEFS_HAS_BLOCKDEV
-extern lfs_ssize_t mosaico_lfs_size(lfs_t *, bool (*)(void *), void *);
-esp_err_t mosaico_littlefs_usage(esp_blockdev_handle_t blockdev, size_t *total,
-                                size_t *used, bool (*cancel)(void *), void *ctx) {
-    int index;
-    esp_err_t err = esp_littlefs_by_blockdev(blockdev, &index);
-    if (err != ESP_OK) return err;
-    esp_littlefs_t *efs = _efs[index];
-    sem_take(efs);
-    size_t t = (size_t)efs->cfg.block_size * efs->fs->block_count;
-    lfs_ssize_t blocks = mosaico_lfs_size(efs->fs, cancel, ctx);
-    sem_give(efs);
-    if (blocks == -125) return ESP_ERR_INVALID_STATE;
-    if (blocks < 0) return ESP_FAIL;
-    *total = t;
-    *used = MIN(t, (size_t)efs->cfg.block_size * (size_t)blocks);
-    return ESP_OK;
-}
-#endif

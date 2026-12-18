@@ -3,7 +3,7 @@ dependencies:
 description: LittleFS is a small fail-safe filesystem for micro-controllers.
 repository: git://github.com/joltwallet/esp_littlefs.git
 repository_info:
-  commit_sha: 75e4cd412d17c18cd8a10d3dbf09d2620b6dd2e8
+  commit_sha: 999328e76f1af43e8c12ba5e26dbce48a757eb9c
   path: .
 url: https://github.com/joltwallet/esp_littlefs
-version: 1.23.0
+version: 1.23.4

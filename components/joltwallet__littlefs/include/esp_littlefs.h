@@ -23,10 +23,10 @@
 extern "C" {
 #endif
 
-#define ESP_LITTLEFS_VERSION_NUMBER "1.23.0"
+#define ESP_LITTLEFS_VERSION_NUMBER "1.23.4"
 #define ESP_LITTLEFS_VERSION_MAJOR 1
 #define ESP_LITTLEFS_VERSION_MINOR 23
-#define ESP_LITTLEFS_VERSION_PATCH 0
+#define ESP_LITTLEFS_VERSION_PATCH 4
 
 #ifdef ESP8266
 // ESP8266 RTOS SDK default enables VFS DIR support
@@ -84,7 +84,7 @@ typedef struct {
  *
  * @param   conf                      Pointer to esp_vfs_littlefs_conf_t configuration structure
  *
- * @return
+ * @return  
  *          - ESP_OK                  if success
  *          - ESP_ERR_NO_MEM          if objects could not be allocated
  *          - ESP_ERR_INVALID_STATE   if already mounted or partition is encrypted
@@ -98,7 +98,7 @@ esp_err_t esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t * conf);
  *
  * @param partition_label  Label of the partition to unregister.
  *
- * @return
+ * @return  
  *          - ESP_OK if successful
  *          - ESP_ERR_INVALID_STATE already unregistered
  */
@@ -122,7 +122,7 @@ esp_err_t esp_vfs_littlefs_unregister_sdmmc(sdmmc_card_t *sdcard);
  *
  * @param partition  partition to unregister.
  *
- * @return
+ * @return  
  *          - ESP_OK if successful
  *          - ESP_ERR_INVALID_STATE already unregistered
  */
@@ -148,7 +148,7 @@ esp_err_t esp_vfs_littlefs_unregister_blockdev(esp_blockdev_handle_t blockdev);
  *
  * @param partition_label  Label of the partition to check.
  *
- * @return
+ * @return  
  *          - true    if mounted
  *          - false   if not mounted
  */
@@ -159,7 +159,7 @@ bool esp_littlefs_mounted(const char* partition_label);
  *
  * @param partition  partition to check.
  *
- * @return
+ * @return  
  *          - true    if mounted
  *          - false   if not mounted
  */
@@ -184,7 +184,7 @@ bool esp_littlefs_sdmmc_mounted(sdmmc_card_t *sdcard);
  *
  * @param blockdev  blockdev to check.
  *
- * @return
+ * @return  
  *          - true    if mounted
  *          - false   if not mounted
  */
@@ -195,7 +195,7 @@ bool esp_littlefs_blockdev_mounted(esp_blockdev_handle_t blockdev);
  * Format the littlefs partition
  *
  * @param partition_label  Label of the partition to format.
- * @return
+ * @return  
  *          - ESP_OK      if successful
  *          - ESP_FAIL    on error
  */
@@ -256,7 +256,7 @@ esp_err_t esp_littlefs_info(const char* partition_label, size_t* total_bytes, si
  * @param[out] total_bytes          Size of the file system
  * @param[out] used_bytes           Current used bytes in the file system
  *
- * @return
+ * @return  
  *          - ESP_OK                  if success
  *          - ESP_ERR_INVALID_STATE   if not mounted
  */
@@ -285,7 +285,7 @@ esp_err_t esp_littlefs_sdmmc_info(sdmmc_card_t *sdcard, size_t *total_bytes, siz
  * @param[out] total_bytes          Size of the file system
  * @param[out] used_bytes           Current used bytes in the file system
  *
- * @return
+ * @return  
  *          - ESP_OK                  if success
  *          - ESP_ERR_INVALID_STATE   if not mounted
  */

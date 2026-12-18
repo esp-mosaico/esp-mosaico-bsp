@@ -9,7 +9,7 @@ dependencies:
     path: ../esp-mosaico-bsp
     public: true
   joltwallet/littlefs:
-    version: "==1.23.0"
+    version: "==1.23.4"
     override_path: ../joltwallet__littlefs
     rules:
       - if: $CONFIG{MOSAICO_NAND_STORAGE_ENABLE} == True

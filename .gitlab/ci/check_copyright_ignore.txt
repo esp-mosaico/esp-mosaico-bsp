@@ -6,3 +6,6 @@ components/espressif__dhara/dhara/dhara/journal.h
 components/espressif__dhara/dhara/dhara/map.c
 components/espressif__dhara/dhara/dhara/map.h
 components/espressif__spi_nand_flash/src/nand_diag_api.c
+components/joltwallet__littlefs/src/littlefs/lfs.c
+components/joltwallet__littlefs/include/esp_littlefs.h
+components/joltwallet__littlefs/src/esp_littlefs.c

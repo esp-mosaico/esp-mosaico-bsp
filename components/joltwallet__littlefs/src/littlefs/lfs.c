@@ -5178,21 +5178,84 @@ static int lfs_fs_mkconsistent_(lfs_t *lfs) {
 }
 #endif
 
+#ifdef LFS_MIGRATE
 static int lfs_fs_size_count(void *p, lfs_block_t block) {
     (void)block;
     lfs_size_t *size = p;
     *size += 1;
     return 0;
 }
+#endif
+
+static lfs_size_t lfs_ctz_blocks(lfs_t *lfs, lfs_size_t size) {
+    if (size == 0) {
+        return 0;
+    }
+    lfs_off_t off = size - 1;
+    return lfs_ctz_index(lfs, &off) + 1;
+}
 
 static lfs_ssize_t lfs_fs_size_(lfs_t *lfs) {
     lfs_size_t size = 0;
-    int err = lfs_fs_traverse_(lfs, lfs_fs_size_count, &size, false);
-    if (err) {
-        return err;
+#ifdef LFS_MIGRATE
+    if (lfs->lfs1) {
+        int err = lfs_fs_traverse_(lfs, lfs_fs_size_count, &size, false);
+        return err ? err : (lfs_ssize_t)size;
+    }
+#endif
+
+    /* Count mdir pairs and CTZ blocks from directory metadata without reading data blocks. */
+    lfs_mdir_t dir = {.tail = {0, 1}};
+    struct lfs_tortoise_t tortoise = {
+        .pair = {LFS_BLOCK_NULL, LFS_BLOCK_NULL},
+        .i = 1,
+        .period = 1,
+    };
+
+    while (!lfs_pair_isnull(dir.tail)) {
+        if (lfs_tortoise_detectcycles(&dir, &tortoise) < 0) {
+            return LFS_ERR_CORRUPT;
+        }
+        size += 2;
+
+        int err = lfs_dir_fetch(lfs, &dir, dir.tail);
+        if (err) {
+            return err;
+        }
+
+        for (uint16_t id = 0; id < dir.count; id++) {
+            struct lfs_ctz ctz;
+            lfs_stag_t tag = lfs_dir_get(lfs, &dir, LFS_MKTAG(0x700, 0x3ff, 0),
+                    LFS_MKTAG(LFS_TYPE_STRUCT, id, sizeof(ctz)), &ctz);
+            if (tag < 0) {
+                if (tag == LFS_ERR_NOENT) {
+                    continue;
+                }
+                return tag;
+            }
+            if (lfs_tag_type3(tag) == LFS_TYPE_CTZSTRUCT) {
+                lfs_ctz_fromle32(&ctz);
+                size += lfs_ctz_blocks(lfs, ctz.size);
+            }
+        }
     }
 
-    return size;
+#ifndef LFS_READONLY
+    /* Match lfs_fs_traverse_ by counting blocks of open modified non-inline files. */
+    for (lfs_file_t *f = (lfs_file_t *)lfs->mlist; f; f = f->next) {
+        if (f->type != LFS_TYPE_REG || (f->flags & LFS_F_INLINE)) {
+            continue;
+        }
+        if ((f->flags & LFS_F_DIRTY) || (f->flags & LFS_F_DUSTY)) {
+            size += lfs_ctz_blocks(lfs, f->ctz.size);
+        }
+        if (f->flags & LFS_F_WRITING) {
+            size += lfs_ctz_blocks(lfs, f->pos);
+        }
+    }
+#endif
+
+    return (lfs_ssize_t)size;
 }
 
 // explicit garbage collection
@@ -6555,27 +6618,3 @@ int lfs_migrate(lfs_t *lfs, const struct lfs_config *cfg) {
     return err;
 }
 #endif
-
-
-/* Product extension: count the same committed blocks as lfs_fs_size, with
- * cooperative read-only cancellation. Do not include orphan/open-file blocks. */
-typedef struct {
-    lfs_size_t blocks;
-    bool (*cancel)(void *);
-    void *ctx;
-} mosaico_usage_t;
-static int mosaico_usage_count(void *arg, lfs_block_t block) {
-    (void)block;
-    mosaico_usage_t *s = arg;
-    if (s->cancel && s->cancel(s->ctx)) return -125;
-    ++s->blocks;
-    return 0;
-}
-lfs_ssize_t mosaico_lfs_size(lfs_t *lfs, bool (*cancel)(void *), void *ctx) {
-    int err = LFS_LOCK(lfs->cfg);
-    if (err) return err;
-    mosaico_usage_t s = {.cancel = cancel, .ctx = ctx};
-    err = lfs_fs_traverse_(lfs, mosaico_usage_count, &s, false);
-    LFS_UNLOCK(lfs->cfg);
-    return err ? err : (lfs_ssize_t)s.blocks;
-}
