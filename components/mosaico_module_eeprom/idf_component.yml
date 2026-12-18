@@ -1,0 +1,13 @@
+version: "0.1.0"
+description: EEPROM profiles, programming and read-back verification for ESP-Mosaico modules
+license: Apache-2.0
+targets:
+  - esp32s31
+dependencies:
+  esp-mosaico-bsp:
+    version: "^0.2"
+    override_path: ../esp-mosaico-bsp
+  mosaico_module_mgr:
+    version: "^0.1"
+    public: true
+    override_path: ../mosaico_module_mgr

@@ -26,7 +26,7 @@ static lv_obj_t *s_progress_bar;
 static lv_obj_t *s_progress_label;
 static lv_obj_t *s_result_label;
 static lv_obj_t *s_write_btn;
-static char s_dropdown_options[512];
+static char s_dropdown_options[1024];
 static bool s_writing;
 
 static void build_dropdown_options(void)

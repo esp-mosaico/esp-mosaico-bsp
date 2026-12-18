@@ -1,3 +1,5 @@
 dependencies:
+  mosaico_module_eeprom:
+    path: ../../../components/mosaico_module_eeprom
   mosaico_module_mgr:
     path: ../../../components/mosaico_module_mgr
