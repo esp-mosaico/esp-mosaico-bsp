@@ -10,6 +10,7 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "driver/ledc.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -85,6 +86,26 @@ esp_err_t bsp_subboard_slot_from_eeprom_addr(uint8_t eeprom_addr,
  */
 esp_err_t bsp_subboard_eeprom_addr_from_slot(bsp_subboard_slot_t slot,
                                              uint8_t *out_addr);
+
+/**
+ * @brief Reserve a low-speed LEDC timer and a mask of channels for an expansion module.
+ *
+ * Reserve before configuring LEDC. Returns ESP_ERR_INVALID_STATE if the timer or
+ * any requested channel is already reserved, including by the mainboard.
+ */
+esp_err_t bsp_subboard_claim_ledc(ledc_timer_t timer, uint32_t channel_mask);
+
+/** @brief Release the matching reservation after stopping and disconnecting its outputs. */
+void bsp_subboard_release_ledc(ledc_timer_t timer, uint32_t channel_mask);
+
+/** @brief Disconnect a module output and keep its idle level low without driving the next board. */
+esp_err_t bsp_subboard_release_output(gpio_num_t io);
+
+/** @brief Disable and remove a GPIO handler from task context. Keep its context alive on failure. */
+esp_err_t bsp_subboard_remove_gpio_isr(gpio_num_t io);
+
+/** @brief Detach a module device, retrying briefly if the shared I2C bus is busy. */
+esp_err_t bsp_subboard_remove_i2c_device(i2c_master_dev_handle_t device);
 
 /**
  * @brief Map a left-slot canonical GPIO onto the active slot

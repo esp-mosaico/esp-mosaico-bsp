@@ -29,6 +29,16 @@ static const eeprom_board_profile_t s_profiles[] = {
     {"Relay Board", MOSAICO_BOARD_TYPE_RELAY, 1, "RelayBoard"},
     {"IO Test Board", 0x15, 1, "IoTestBoard"},
     {"Interaction Board", MOSAICO_BOARD_TYPE_INTERACT, 1, "InteractionBoard"},
+    {"Module Key Array", MOSAICO_BOARD_TYPE_KEY_ARRAY, 1, "ModuleKeyArray"},
+    {"Module Rotary Knob", MOSAICO_BOARD_TYPE_ROTARY_KNOB, 1, "ModuleRotaryKnob"},
+    {"Module Lighting Control 1", MOSAICO_BOARD_TYPE_LIGHTING_CTRL, 1, "ModuleLightingCtrl1"},
+    {"Module Lighting Control 2", MOSAICO_BOARD_TYPE_LIGHTING_CTRL, 2, "ModuleLightingCtrl2"},
+    {"Module Side Power", MOSAICO_BOARD_TYPE_SIDE_POWER, 1, "ModuleSidePower"},
+    {"Module Touch Expansion", MOSAICO_BOARD_TYPE_TOUCH_EXP, 1, "ModuleTouchExpansion"},
+    {"Module Motion Control", MOSAICO_BOARD_TYPE_MOTION_CTRL, 1, "ModuleMotionControl"},
+    {"Module IR & Env Sensing", MOSAICO_BOARD_TYPE_IR_ENV, 1, "ModuleIrEnvSensing"},
+    {"Module Drive & Generate", MOSAICO_BOARD_TYPE_DRIVE_GEN, 1, "ModuleDriveGenerate"},
+    {"Module Dual-Mode NFC", MOSAICO_BOARD_TYPE_DUAL_NFC, 1, "ModuleDualModeNfc"},
 };
 
 size_t eeprom_program_profile_count(void)
@@ -39,6 +49,17 @@ size_t eeprom_program_profile_count(void)
 const eeprom_board_profile_t *eeprom_program_get_profile(size_t index)
 {
     return index < eeprom_program_profile_count() ? &s_profiles[index] : NULL;
+}
+
+int eeprom_program_find_profile(mosaico_board_type_t board_type, uint16_t board_id)
+{
+    for (size_t i = 0; i < eeprom_program_profile_count(); ++i) {
+        if (s_profiles[i].board_type == board_type &&
+            s_profiles[i].board_id == board_id) {
+            return (int)i;
+        }
+    }
+    return -1;
 }
 
 static void write_le16(uint8_t *dest, uint16_t value)
@@ -110,26 +131,48 @@ esp_err_t eeprom_program_init(i2c_master_bus_handle_t bus)
     return ESP_OK;
 }
 
-esp_err_t eeprom_program_run(size_t profile_index, eeprom_program_progress_cb_t progress_cb,
-                            eeprom_program_result_t *result)
+esp_err_t eeprom_program_deinit(void)
+{
+    esp_err_t result = ESP_OK;
+    for (size_t i = 0; i < 2; ++i) {
+        if (!s_devices[i]) {
+            continue;
+        }
+        const esp_err_t err = i2c_master_bus_rm_device(s_devices[i]);
+        if (err == ESP_OK) {
+            s_devices[i] = NULL;
+        } else {
+            ESP_LOGE(TAG, "Remove EEPROM device %u failed: %s",
+                     (unsigned)i, esp_err_to_name(err));
+            result = err;
+        }
+    }
+    if (!s_devices[0] && !s_devices[1]) {
+        s_bus = NULL;
+    }
+    return result;
+}
+
+static esp_err_t program_slot(size_t profile_index, mosaico_module_mgr_slot_t slot,
+                              eeprom_program_progress_cb_t progress_cb,
+                              eeprom_program_result_t *result)
 {
     const eeprom_board_profile_t *profile = eeprom_program_get_profile(profile_index);
-    if (!profile || !result) {
+    if (!profile || !result ||
+        (slot != MOSAICO_MODULE_MGR_SLOT_LEFT &&
+         slot != MOSAICO_MODULE_MGR_SLOT_RIGHT)) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!s_bus) {
         return ESP_ERR_INVALID_STATE;
     }
     memset(result, 0, sizeof(*result));
-    uint8_t addr = BSP_SUBBOARD_EEPROM_ADDR_LEFT;
-    result->slot = MOSAICO_MODULE_MGR_SLOT_LEFT;
+    const uint8_t addr =
+        slot == MOSAICO_MODULE_MGR_SLOT_LEFT
+            ? BSP_SUBBOARD_EEPROM_ADDR_LEFT
+            : BSP_SUBBOARD_EEPROM_ADDR_RIGHT;
+    result->slot = slot;
     esp_err_t err = i2c_master_probe(s_bus, addr, 100);
-    /* Only an absent left EEPROM permits trying the right address. */
-    if (err == ESP_ERR_NOT_FOUND) {
-        addr = BSP_SUBBOARD_EEPROM_ADDR_RIGHT;
-        result->slot = MOSAICO_MODULE_MGR_SLOT_RIGHT;
-        err = i2c_master_probe(s_bus, addr, 100);
-    }
     if (err != ESP_OK) {
         snprintf(result->message, sizeof(result->message), "Probe failed: %s", esp_err_to_name(err));
         ESP_LOGE(TAG, "Probe 0x%02X failed: %s", addr, esp_err_to_name(err));
@@ -138,7 +181,7 @@ esp_err_t eeprom_program_run(size_t profile_index, eeprom_program_progress_cb_t 
 
     uint8_t image[MOSAICO_MODULE_MGR_EEPROM_IMAGE_SIZE];
     build_image(profile, image);
-    i2c_master_dev_handle_t device = s_devices[result->slot];
+    i2c_master_dev_handle_t device = s_devices[slot];
 
     ESP_LOGI(TAG, "Writing %s to 0x%02X, module hw=v1.2", profile->label, addr);
     for (size_t offset = 0; offset < sizeof(image); offset += EEPROM_PAGE_SIZE) {
@@ -181,4 +224,30 @@ esp_err_t eeprom_program_run(size_t profile_index, eeprom_program_progress_cb_t 
         progress_cb(100, result->success ? "Write succeeded" : "Write failed");
     }
     return err;
+}
+
+esp_err_t eeprom_program_run_slot(size_t profile_index, mosaico_module_mgr_slot_t slot,
+                                  eeprom_program_progress_cb_t progress_cb,
+                                  eeprom_program_result_t *result)
+{
+    return program_slot(profile_index, slot, progress_cb, result);
+}
+
+esp_err_t eeprom_program_run(size_t profile_index, eeprom_program_progress_cb_t progress_cb,
+                             eeprom_program_result_t *result)
+{
+    if (!s_bus || !result) {
+        return !result ? ESP_ERR_INVALID_ARG : ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = i2c_master_probe(s_bus, BSP_SUBBOARD_EEPROM_ADDR_LEFT, 100);
+    mosaico_module_mgr_slot_t slot = MOSAICO_MODULE_MGR_SLOT_LEFT;
+    if (err == ESP_ERR_NOT_FOUND) {
+        slot = MOSAICO_MODULE_MGR_SLOT_RIGHT;
+    } else if (err != ESP_OK) {
+        memset(result, 0, sizeof(*result));
+        snprintf(result->message, sizeof(result->message), "Probe failed: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+    return program_slot(profile_index, slot, progress_cb, result);
 }
