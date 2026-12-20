@@ -12,6 +12,14 @@ menu "ESP-Mosaico BSP"
             Disable for GSP or other renderers using the raw panel and touch
             interfaces. The renderer owns synchronization in that mode.
 
+    config BSP_LCD_QSPI_PARLIO
+        bool "Use PARLIO TX for the CO5300 display"
+        depends on BSP_DISPLAY_ENABLE
+        default y
+        help
+            Drive the write-only QSPI display using PARLIO TX on the
+            same pins. This frees SPI3 for other peripherals.
+
     config BSP_CO5300_ENABLE_TE
         bool "Enable CO5300 TE anti-tearing synchronization"
         depends on BSP_DISPLAY_ENABLE

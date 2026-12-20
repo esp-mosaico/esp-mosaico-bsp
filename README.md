@@ -85,8 +85,13 @@ For optional NAND file storage, use [mosaico_nand_storage](components/mosaico_na
 It provides retained LittleFS mounting, a configurable read cache and explicit
 post-commit reclamation. Existing page-API applications keep BDL disabled.
 NAND uses SPI2 native IO_MUX and supports Zbit ZB35Q01CYIG alongside the existing devices.
-The CO5300 display uses SPI3. NAND defaults to QIO 80 MHz with short-command polling.
+NAND defaults to QIO 80 MHz with short-command polling.
 File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overrides take priority.
+
+The CO5300 uses PARLIO TX by default, leaving SPI3 free. Set
+`CONFIG_BSP_LCD_QSPI_PARLIO=n` to use SPI3 on the same pins at 40 MHz.
+PARLIO reserves one TX unit and a 4 KiB DMA buffer. Keep pixel data valid
+until the transfer callback.
 
 ## Repository Structure
 
