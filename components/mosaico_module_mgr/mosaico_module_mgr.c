@@ -54,6 +54,8 @@ typedef struct {
     TickType_t next_descriptor_tick;
     uint32_t scan_token;
     uint32_t lease_id;
+    mosaico_module_cleanup_cb_t cleanup;
+    void *cleanup_ctx;
     uint32_t claim_flags;
     uint32_t pending_changes;
     esp_err_t probe_error;
@@ -305,6 +307,24 @@ const char *mosaico_module_mgr_type_to_name(mosaico_board_type_t type)
         return "Display";
     case MOSAICO_BOARD_TYPE_IO_EXP:
         return "I/O Expansion";
+    case MOSAICO_BOARD_TYPE_KEY_ARRAY:
+        return "Key Array";
+    case MOSAICO_BOARD_TYPE_ROTARY_KNOB:
+        return "Rotary Knob";
+    case MOSAICO_BOARD_TYPE_LIGHTING_CTRL:
+        return "Lighting Control";
+    case MOSAICO_BOARD_TYPE_SIDE_POWER:
+        return "Side Power";
+    case MOSAICO_BOARD_TYPE_TOUCH_EXP:
+        return "Touch Expansion";
+    case MOSAICO_BOARD_TYPE_MOTION_CTRL:
+        return "Motion Control";
+    case MOSAICO_BOARD_TYPE_IR_ENV:
+        return "IR & Environmental Sensing";
+    case MOSAICO_BOARD_TYPE_DRIVE_GEN:
+        return "Drive & Generate";
+    case MOSAICO_BOARD_TYPE_DUAL_NFC:
+        return "Dual-Mode NFC";
     default:
         return "Unknown";
     }
@@ -696,6 +716,39 @@ static void event_task(void *arg)
     vTaskDelete(NULL);
 }
 
+esp_err_t mosaico_module_mgr_defer_cleanup(const mosaico_module_lease_t *lease,
+                                           mosaico_module_cleanup_cb_t cleanup, void *ctx)
+{
+    ESP_RETURN_ON_FALSE(lease && slot_is_valid(lease->slot) && lease->id && cleanup && ctx,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid cleanup");
+    ESP_RETURN_ON_FALSE(lifecycle_get() == MANAGER_RUNNING, ESP_ERR_INVALID_STATE, TAG, "manager stopped");
+    xSemaphoreTake(s_manager.lock, portMAX_DELAY);
+    slot_state_t *state = &s_manager.slots[lease->slot];
+    if (state->lease_id != lease->id || state->info.owner_state != MOSAICO_MODULE_OWNER_CLAIMED ||
+        state->cleanup) {
+        xSemaphoreGive(s_manager.lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    state->cleanup = cleanup;
+    state->cleanup_ctx = ctx;
+    xSemaphoreGive(s_manager.lock);
+    return ESP_OK;
+}
+
+static void retry_cleanup(size_t index)
+{
+    xSemaphoreTake(s_manager.lock, portMAX_DELAY);
+    const slot_state_t *state = &s_manager.slots[index];
+    mosaico_module_cleanup_cb_t cleanup = state->cleanup;
+    void *ctx = state->cleanup_ctx;
+    xSemaphoreGive(s_manager.lock);
+
+    /* The callback releases the lease through the manager, outside its lock. */
+    if (cleanup && cleanup(ctx) != ESP_OK) {
+        ESP_LOGW(TAG, "Slot %u cleanup still pending", (unsigned)index);
+    }
+}
+
 static void scan_task(void *arg)
 {
     (void)arg;
@@ -707,6 +760,9 @@ static void scan_task(void *arg)
         uint32_t scan_mask = 0;
         TickType_t now = xTaskGetTickCount();
         if (tick_reached(now, next_period)) {
+            for (size_t i = 0; i < MOSAICO_MODULE_MGR_SLOT_COUNT; ++i) {
+                retry_cleanup(i);
+            }
             scan_mask = (1U << MOSAICO_MODULE_MGR_SLOT_COUNT) - 1U;
             do {
                 next_period += period;
@@ -998,7 +1054,11 @@ static bool claim_matches_locked(const slot_state_t *state, const mosaico_module
         return false;
     }
     if (state->info.descriptor_state == MOSAICO_MODULE_DESCRIPTOR_VALID) {
-        return state->info.eeprom.board_type == (uint8_t)config->expected_type;
+        if (state->info.eeprom.board_type != (uint8_t)config->expected_type) {
+            return false;
+        }
+        return config->expected_board_id == 0 ||
+               state->info.eeprom.board_id == config->expected_board_id;
     }
     return state->info.descriptor_state == MOSAICO_MODULE_DESCRIPTOR_INVALID &&
            (config->flags & MOSAICO_MODULE_CLAIM_ALLOW_INVALID_DESCRIPTOR);
@@ -1177,6 +1237,8 @@ esp_err_t mosaico_module_mgr_release(const mosaico_module_lease_t *lease)
     if (restore_ret == ESP_OK) {
         state->info.owner_state = MOSAICO_MODULE_OWNER_FREE;
         state->lease_id = 0;
+        state->cleanup = NULL;
+        state->cleanup_ctx = NULL;
         state->claim_flags = 0;
         state->resource_error = ESP_OK;
         state->rescan_requested = true;

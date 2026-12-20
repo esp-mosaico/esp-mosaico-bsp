@@ -11,8 +11,11 @@
 #include "bsp/power.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_cpu.h"
+#include "esp_ipc.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "bsp_subboard";
 
@@ -64,9 +67,15 @@ static const bsp_subboard_gpio_pair_t s_gpio_pairs[] = {
     {GPIO_NUM_18, GPIO_NUM_54},
     {GPIO_NUM_19, GPIO_NUM_52},
     {GPIO_NUM_55, GPIO_NUM_49},
+    {GPIO_NUM_33, GPIO_NUM_59}, /* H13: USJ_DN <-> RX0 */
+    {GPIO_NUM_34, GPIO_NUM_58}, /* H15: USJ_DP <-> TX0 */
 };
 
 static portMUX_TYPE s_resource_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_ledc_channels[LEDC_TIMER_MAX] = {
+    [LEDC_TIMER_0] = 1U << LEDC_CHANNEL_0, /* Mainboard motor */
+    [LEDC_TIMER_1] = 1U << LEDC_CHANNEL_1, /* Mainboard power ramp */
+};
 static i2c_master_bus_handle_t s_i2c_bus;
 static bool s_subboard_initialized;
 
@@ -208,6 +217,81 @@ esp_err_t bsp_subboard_eeprom_addr_from_slot(bsp_subboard_slot_t slot,
                         ESP_ERR_INVALID_ARG, TAG, "invalid EEPROM address request");
     *out_addr = s_slot_configs[slot].eeprom_addr;
     return ESP_OK;
+}
+
+esp_err_t bsp_subboard_claim_ledc(ledc_timer_t timer, uint32_t channel_mask)
+{
+    const uint32_t available = (1U << LEDC_CHANNEL_MAX) - 1U;
+    if ((unsigned)timer >= LEDC_TIMER_MAX || channel_mask == 0 || (channel_mask & ~available) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    portENTER_CRITICAL(&s_resource_lock);
+    bool busy = s_ledc_channels[timer] != 0;
+    for (size_t i = 0; i < LEDC_TIMER_MAX; ++i) {
+        busy |= (s_ledc_channels[i] & channel_mask) != 0;
+    }
+    if (!busy) {
+        s_ledc_channels[timer] = channel_mask;
+    }
+    portEXIT_CRITICAL(&s_resource_lock);
+    return busy ? ESP_ERR_INVALID_STATE : ESP_OK;
+}
+
+void bsp_subboard_release_ledc(ledc_timer_t timer, uint32_t channel_mask)
+{
+    if (timer <= LEDC_TIMER_1 || timer >= LEDC_TIMER_MAX) {
+        return;
+    }
+    portENTER_CRITICAL(&s_resource_lock);
+    if (s_ledc_channels[timer] == channel_mask) {
+        s_ledc_channels[timer] = 0;
+    }
+    portEXIT_CRITICAL(&s_resource_lock);
+}
+
+esp_err_t bsp_subboard_release_output(gpio_num_t io)
+{
+    ESP_RETURN_ON_FALSE(GPIO_IS_VALID_OUTPUT_GPIO(io), ESP_ERR_INVALID_ARG, TAG, "invalid output");
+    const gpio_config_t cfg = {
+        .pin_bit_mask = BIT64(io),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    return gpio_config(&cfg);
+}
+
+#if CONFIG_FREERTOS_NUMBER_OF_CORES > 1
+static void gpio_isr_barrier(void *arg)
+{
+    /* Reaching task context means any previous GPIO ISR on this CPU has returned. */
+    (void)arg;
+}
+#endif
+
+esp_err_t bsp_subboard_remove_gpio_isr(gpio_num_t io)
+{
+    ESP_RETURN_ON_ERROR(gpio_intr_disable(io), TAG, "disable GPIO interrupt failed");
+#if CONFIG_FREERTOS_NUMBER_OF_CORES > 1
+    /* The shared GPIO service may have captured this pin on the other CPU.
+     * Wait before changing its callback and argument in the dispatch table. */
+    ESP_RETURN_ON_ERROR(esp_ipc_call_blocking(esp_cpu_get_core_id() ^ 1, gpio_isr_barrier, NULL),
+                        TAG, "wait for GPIO ISR failed");
+#endif
+    return gpio_isr_handler_remove(io);
+}
+
+esp_err_t bsp_subboard_remove_i2c_device(i2c_master_dev_handle_t device)
+{
+    for (unsigned attempt = 0; ; ++attempt) {
+        esp_err_t ret = i2c_master_bus_rm_device(device);
+        if (ret != ESP_ERR_INVALID_STATE || attempt == 2) {
+            return ret;
+        }
+        vTaskDelay(1);
+    }
 }
 
 gpio_num_t bsp_subboard_map_gpio(bsp_subboard_slot_t slot, gpio_num_t left_gpio)
