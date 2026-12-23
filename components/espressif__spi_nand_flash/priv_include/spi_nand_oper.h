@@ -47,6 +47,7 @@ typedef struct spi_nand_transaction_t spi_nand_transaction_t;
 #define CMD_ERASE_BLOCK     0xD8
 #define CMD_READ_DIO        0xBB
 #define CMD_READ_QIO        0xEB
+#define CMD_RESET           0xFF
 
 #define REG_PROTECT         0xA0
 #define REG_CONFIG          0xB0
@@ -70,6 +71,7 @@ esp_err_t spi_nand_read(spi_nand_flash_device_t *handle, uint8_t *data, uint16_t
 esp_err_t spi_nand_program_execute(spi_nand_flash_device_t *handle, uint32_t page);
 esp_err_t spi_nand_program_load(spi_nand_flash_device_t *handle, const uint8_t *data, uint16_t column, uint16_t length);
 esp_err_t spi_nand_erase_block(spi_nand_flash_device_t *handle, uint32_t page);
+esp_err_t spi_nand_reset(spi_nand_flash_device_t *handle);
 
 /** Single-I/O cache read (used for ONFI probe and generic chips). */
 esp_err_t spi_nand_read_sio(spi_nand_flash_device_t *handle, uint8_t *data, uint16_t column, uint16_t length);
