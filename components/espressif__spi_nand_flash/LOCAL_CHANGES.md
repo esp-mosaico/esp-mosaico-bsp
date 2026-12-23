@@ -13,6 +13,7 @@ This is a modified local copy; the manifest version denotes the upstream baselin
 - Replace single-sector read-refresh rewrite in `nand.c` with block-level ECC refresh (`dhara_map_refresh_block`) covering both data and checkpoint pages, skipped on read-only handles and unmapped `0xFF` reads; suppress stale refresh requests during `dhara_map_resume()` and set 8-bit ECC GigaDevice refresh threshold to 5 bits.
 - Verify ECC status, all 4 OOB marker bytes, and all main-area words are erased in `nand_is_free()` so early power-loss torn pages with `0xFF` OOB markers are never reprogrammed.
 - Wait for `STAT_BUSY` (`OIP=0`) before chip detection in `nand_init_device()` using yielding timer waits; escalate to `CMD_RESET (0xFF)` and, if OIP remains latched across soft reset, a read-only `CMD_PAGE_READ (0x13)` on page 0 followed by a post-recovery `0xFF` reset.
+- Propagate non-ECC NAND I/O errors during `dhara_map_resume()` out of `dhara_init()` and `spi_nand_flash_init_device()`, short-circuiting remaining resume scans once latched so timeouts fail fast and never masquerade as an empty chip requiring format.
 - Omit upstream `test_app` and `host_test` trees.
 
 Selected by the BSP/storage manifests with same-repository `override_path` dependencies. Reapply patches and rerun storage tests/builds when upgrading;
