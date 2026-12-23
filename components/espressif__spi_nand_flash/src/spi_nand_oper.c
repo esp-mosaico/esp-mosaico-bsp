@@ -437,3 +437,12 @@ esp_err_t spi_nand_erase_block(spi_nand_flash_device_t *handle, uint32_t page)
 
     return spi_nand_execute_transaction(handle, &t);
 }
+
+esp_err_t spi_nand_reset(spi_nand_flash_device_t *handle)
+{
+    spi_nand_transaction_t t = {
+        .command = CMD_RESET,
+    };
+
+    return spi_nand_execute_transaction(handle, &t);
+}

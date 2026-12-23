@@ -58,6 +58,15 @@ static struct {
     bool ecc_inject_armed;
     uint32_t ecc_inject_page;
     nand_ecc_status_t ecc_inject_status;
+    bool fail_is_bad;
+    uint32_t is_bad_count;
+    bool force_status_busy;
+    bool clear_busy_on_reset;
+    bool clear_busy_on_read_page;
+    uint32_t reset_count;
+    uint32_t read_page_count;
+    uint32_t recovery_read_count;
+    uint32_t recovery_read_page;
 } s_fault;
 static uint32_t s_programmed[MAX_PAGES / 32U];
 static esp_blockdev_handle_t s_device;
@@ -69,11 +78,14 @@ esp_err_t __real_nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32
 esp_err_t __real_nand_prog(spi_nand_flash_device_t *handle, uint32_t page, const uint8_t *data);
 esp_err_t __real_nand_read(spi_nand_flash_device_t *handle, uint32_t page, size_t offset, size_t length, uint8_t *data);
 esp_err_t __real_nand_mark_bad(spi_nand_flash_device_t *handle, uint32_t block);
+esp_err_t __real_nand_is_bad(spi_nand_flash_device_t *handle, uint32_t block, bool *is_bad_status);
 esp_err_t __real_spi_nand_read_page(spi_nand_flash_device_t *handle, uint32_t page);
 esp_err_t __real_spi_nand_program_load(spi_nand_flash_device_t *handle, const uint8_t *data, uint16_t column,
                                        uint16_t length);
 esp_err_t __real_spi_nand_program_execute(spi_nand_flash_device_t *handle, uint32_t page);
 esp_err_t __real_spi_nand_erase_block(spi_nand_flash_device_t *handle, uint32_t page);
+esp_err_t __real_spi_nand_read_register(spi_nand_flash_device_t *handle, uint8_t reg, uint8_t *val);
+esp_err_t __real_spi_nand_reset(spi_nand_flash_device_t *handle);
 
 esp_err_t __wrap_nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
 {
@@ -132,8 +144,49 @@ esp_err_t __wrap_nand_mark_bad(spi_nand_flash_device_t *handle, uint32_t block)
     return ESP_OK;
 }
 
+esp_err_t __wrap_nand_is_bad(spi_nand_flash_device_t *handle, uint32_t block, bool *is_bad_status)
+{
+    if (s_fault.active) {
+        ++s_fault.is_bad_count;
+    }
+    if (s_fault.active && s_fault.fail_is_bad) {
+        return ESP_ERR_TIMEOUT;
+    }
+    return __real_nand_is_bad(handle, block, is_bad_status);
+}
+
+esp_err_t __wrap_spi_nand_read_register(spi_nand_flash_device_t *handle, uint8_t reg, uint8_t *val)
+{
+    if (s_fault.active && s_fault.force_status_busy && reg == REG_STATUS) {
+        *val = STAT_BUSY;
+        return ESP_OK;
+    }
+    return __real_spi_nand_read_register(handle, reg, val);
+}
+
+esp_err_t __wrap_spi_nand_reset(spi_nand_flash_device_t *handle)
+{
+    if (s_fault.active) {
+        ++s_fault.reset_count;
+        if (s_fault.clear_busy_on_reset) {
+            s_fault.force_status_busy = false;
+        }
+    }
+    return __real_spi_nand_reset(handle);
+}
+
 esp_err_t __wrap_spi_nand_read_page(spi_nand_flash_device_t *handle, uint32_t page)
 {
+    if (s_fault.active) {
+        ++s_fault.read_page_count;
+        if (s_fault.force_status_busy) {
+            ++s_fault.recovery_read_count;
+            s_fault.recovery_read_page = page;
+            if (s_fault.clear_busy_on_read_page) {
+                s_fault.force_status_busy = false;
+            }
+        }
+    }
     if (s_fault.active && s_fault.in_copy && s_fault.fail_copy_read) {
         s_fault.fail_copy_read = false;
         printf("copy_fault source read fails page=%" PRIu32 "\n", page);
@@ -560,5 +613,71 @@ TEST_CASE("P0 ECC refresh skips read-only device and survives refresh failure", 
 
     TEST_ESP_OK(sync_device());
     verify_sectors(total_sectors);
+    nand_copy_fault_cleanup();
+}
+
+TEST_CASE("P0 resume I/O timeout aborts mount without requesting format", "[nand][storage][p0][auto]")
+{
+    (void)mosaico_nand_storage_unmount();
+    memset(&s_fault, 0, sizeof(s_fault));
+    s_fault.active = true;
+    s_fault.fail_is_bad = true;
+
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, mosaico_nand_storage_mount(NULL));
+    TEST_ASSERT_EQUAL(MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN, mosaico_nand_storage_recoverability());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_fault.is_bad_count);
+
+    s_fault.fail_is_bad = false;
+    s_fault.active = false;
+    TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &s_device));
+    TEST_ASSERT_NOT_NULL(s_device);
+    nand_copy_fault_cleanup();
+}
+
+TEST_CASE("P0 init waits for busy NAND and recovers via soft reset or page read", "[nand][storage][p0][auto]")
+{
+    (void)mosaico_nand_storage_unmount();
+
+    /* Recoverable stuck OIP: soft reset clears busy and init succeeds. */
+    memset(&s_fault, 0, sizeof(s_fault));
+    s_fault.active = true;
+    s_fault.force_status_busy = true;
+    s_fault.clear_busy_on_reset = true;
+
+    TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &s_device));
+    TEST_ASSERT_NOT_NULL(s_device);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_fault.reset_count);
+    TEST_ESP_OK(s_device->ops->release(s_device));
+    s_device = NULL;
+
+    /* Latching stuck OIP across soft reset: read-only 0x13 on page 0 clears busy, followed by post-recovery reset. */
+    memset(&s_fault, 0, sizeof(s_fault));
+    s_fault.active = true;
+    s_fault.force_status_busy = true;
+    s_fault.clear_busy_on_read_page = true;
+    s_fault.recovery_read_page = UINT32_MAX;
+
+    TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &s_device));
+    TEST_ASSERT_NOT_NULL(s_device);
+    TEST_ASSERT_EQUAL_UINT32(2U, s_fault.reset_count);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_fault.recovery_read_count);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_fault.recovery_read_page);
+    TEST_ESP_OK(s_device->ops->release(s_device));
+    s_device = NULL;
+
+    /* Unrecoverable stuck OIP: init fails with ESP_ERR_TIMEOUT without leaking resources. */
+    memset(&s_fault, 0, sizeof(s_fault));
+    s_fault.active = true;
+    s_fault.force_status_busy = true;
+
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, bsp_nand_flash_init_blockdev(NULL, &s_device));
+    TEST_ASSERT_NULL(s_device);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_fault.reset_count);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_fault.read_page_count);
+
+    s_fault.force_status_busy = false;
+    s_fault.active = false;
+    TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &s_device));
+    TEST_ASSERT_NOT_NULL(s_device);
     nand_copy_fault_cleanup();
 }

@@ -18,6 +18,7 @@
 #include "freertos/semphr.h"
 #include "spi_nand_oper.h"
 #include "nand.h"
+#include "nand_impl.h"
 #include "nand_device_types.h"
 #include "nand_ecc_decode.h"
 #if CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION
@@ -255,6 +256,53 @@ static void nand_sleep_us(spi_nand_flash_device_t *dev, uint32_t delay_us)
     }
 }
 
+/* Init recovery wait pacing (> 1000 us) so polls yield via esp_timer rather than
+ * busy-spinning when poll_short_commands is enabled. */
+#define NAND_INIT_READY_PACE_US      2000U
+
+/* Wait for any in-flight operation from before MCU reset; escalate to soft reset (0xFF)
+ * and read-only page read recovery (0x13 + 0xFF) only if OIP remains stuck. */
+static esp_err_t ensure_chip_ready(spi_nand_flash_device_t *dev)
+{
+    uint8_t status = 0;
+    ESP_RETURN_ON_ERROR(spi_nand_read_register(dev, REG_STATUS, &status), TAG,
+                        "Failed to read initial NAND status");
+    if ((status & STAT_BUSY) == 0) {
+        return ESP_OK;
+    }
+
+    ESP_LOGW(TAG, "NAND busy on init (status=0x%02x); waiting for ready", status);
+    esp_err_t ret = nand_wait_for_ready(dev, NAND_INIT_READY_PACE_US, NULL);
+    if (ret != ESP_ERR_TIMEOUT) {
+        return ret;
+    }
+
+    ESP_LOGW(TAG, "NAND still busy on init; issuing soft reset (0xFF)");
+    ESP_RETURN_ON_ERROR(spi_nand_reset(dev), TAG, "Soft reset command failed");
+    /* Allow tRST (up to ~1-2 ms across SPI NAND parts) before polling STATUS. */
+    nand_sleep_us(dev, 1000U);
+    ret = nand_wait_for_ready(dev, NAND_INIT_READY_PACE_US, NULL);
+    if (ret != ESP_ERR_TIMEOUT) {
+        return ret;
+    }
+
+    /* Some parts (observed on Zbit ZB35Q01CYIG after an aborted SPI transaction)
+     * latch OIP=1 across soft reset (0xFF) until a read-only Page Read to Cache
+     * (0x13) re-arms and completes the internal read FSM, clearing OIP.
+     * Follow with a soft reset once OIP clears so the device returns to a clean idle state. */
+    ESP_LOGW(TAG, "NAND still busy after soft reset; issuing read-only page read recovery (0x13)");
+    ESP_RETURN_ON_ERROR(spi_nand_read_page(dev, 0), TAG, "Recovery page read command failed");
+    nand_sleep_us(dev, 1000U);
+    ret = nand_wait_for_ready(dev, NAND_INIT_READY_PACE_US, NULL);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    ESP_RETURN_ON_ERROR(spi_nand_reset(dev), TAG, "Post-recovery soft reset failed");
+    nand_sleep_us(dev, 1000U);
+    return nand_wait_for_ready(dev, NAND_INIT_READY_PACE_US, NULL);
+}
+
 esp_err_t nand_init_device(spi_nand_flash_config_t *config, spi_nand_flash_device_t **handle)
 {
     esp_err_t ret = ESP_OK;
@@ -280,6 +328,8 @@ esp_err_t nand_init_device(spi_nand_flash_config_t *config, spi_nand_flash_devic
     (*handle)->chip.num_luns_per_target = 1;
     (*handle)->chip.flags = 0;
     (*handle)->chip_source = SPI_NAND_CHIP_SOURCE_DATABASE;
+
+    ESP_GOTO_ON_ERROR(ensure_chip_ready(*handle), fail, TAG, "NAND device not ready during init");
 
 #if CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION
     {

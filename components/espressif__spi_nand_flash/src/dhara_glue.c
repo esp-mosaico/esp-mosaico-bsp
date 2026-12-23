@@ -45,7 +45,16 @@ typedef struct {
     dhara_block_t refresh_block;
     bool refresh_pending;
     bool refreshing;
+    bool resuming;
+    esp_err_t resume_io_err;
 } spi_nand_flash_dhara_priv_data_t;
+
+static inline void dhara_record_resume_io_error(spi_nand_flash_dhara_priv_data_t *priv, esp_err_t ret)
+{
+    if (priv->resuming && ret != ESP_OK && priv->resume_io_err == ESP_OK) {
+        priv->resume_io_err = ret;
+    }
+}
 
 static void dhara_maybe_refresh_block(spi_nand_flash_device_t *handle,
                                       spi_nand_flash_dhara_priv_data_t *priv)
@@ -128,10 +137,25 @@ static esp_err_t dhara_init(spi_nand_flash_device_t *handle, void *bdl_handle)
 
     /* Do not latch stale ECC refresh requests from historical resume scans. */
     dhara_priv_data->refreshing = true;
+    dhara_priv_data->resuming = true;
+    dhara_priv_data->resume_io_err = ESP_OK;
     dhara_error_t ignored;
     dhara_map_resume(&dhara_priv_data->dhara_map, &ignored);
+    dhara_priv_data->resuming = false;
     dhara_priv_data->refreshing = false;
     dhara_priv_data->refresh_pending = false;
+
+    if (dhara_priv_data->resume_io_err != ESP_OK) {
+        const esp_err_t io_err = dhara_priv_data->resume_io_err;
+        ESP_LOGE(TAG, "Dhara resume failed due to NAND I/O error: %s", esp_err_to_name(io_err));
+        free(dhara_priv_data->meta_cache_tags);
+        dhara_priv_data->meta_cache_tags = NULL;
+        free(dhara_priv_data->meta_cache_pages);
+        dhara_priv_data->meta_cache_pages = NULL;
+        free(dhara_priv_data);
+        handle->ops_priv_data = NULL;
+        return io_err;
+    }
 
 #if CONFIG_DHARA_MAP_L2P_CACHE
     const uint32_t total_pages = (uint32_t)handle->chip.num_blocks << handle->chip.log2_ppb;
@@ -298,6 +322,11 @@ int dhara_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, s
                     uint8_t *data, dhara_error_t *err)
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = __containerof(n, spi_nand_flash_dhara_priv_data_t, dhara_nand);
+    /* Short-circuit remaining resume scans once a non-ECC I/O error is latched. */
+    if (dhara_priv_data->resuming && dhara_priv_data->resume_io_err != ESP_OK) {
+        dhara_set_error(err, DHARA_E_NONE);
+        return -1;
+    }
     spi_nand_flash_device_t *dev_handle = dhara_priv_data->parent_handle;
     esp_err_t ret = ESP_OK;
 #ifdef CONFIG_NAND_FLASH_ENABLE_BDL
@@ -320,6 +349,7 @@ int dhara_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, s
                 dev_handle->chip.ecc_data.ecc_corrected_bits_status == NAND_ECC_NOT_CORRECTED) {
             dhara_set_error(err, DHARA_E_ECC);
         } else {
+            dhara_record_resume_io_error(dhara_priv_data, ret);
             dhara_set_error(err, DHARA_E_NONE);
         }
         return -1;
@@ -380,6 +410,10 @@ int dhara_nand_erase(const struct dhara_nand *n, dhara_block_t b, dhara_error_t 
 int dhara_nand_is_bad(const struct dhara_nand *n, dhara_block_t b)
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = __containerof(n, spi_nand_flash_dhara_priv_data_t, dhara_nand);
+    /* Short-circuit remaining resume scans once a non-ECC I/O error is latched. */
+    if (dhara_priv_data->resuming && dhara_priv_data->resume_io_err != ESP_OK) {
+        return 1;
+    }
     bool is_bad_status = false;
     esp_err_t ret = ESP_OK;
 #ifdef CONFIG_NAND_FLASH_ENABLE_BDL
@@ -392,7 +426,11 @@ int dhara_nand_is_bad(const struct dhara_nand *n, dhara_block_t b)
     spi_nand_flash_device_t *dev_handle = dhara_priv_data->parent_handle;
     ret = nand_is_bad(dev_handle, b, &is_bad_status);
 #endif
-    if (ret || is_bad_status == true) {
+    if (ret != ESP_OK) {
+        dhara_record_resume_io_error(dhara_priv_data, ret);
+        return 1;
+    }
+    if (is_bad_status == true) {
         return 1;
     }
     return 0;
@@ -416,6 +454,10 @@ void dhara_nand_mark_bad(const struct dhara_nand *n, dhara_block_t b)
 int dhara_nand_is_free(const struct dhara_nand *n, dhara_page_t p)
 {
     spi_nand_flash_dhara_priv_data_t *dhara_priv_data = __containerof(n, spi_nand_flash_dhara_priv_data_t, dhara_nand);
+    /* Short-circuit remaining resume scans once a non-ECC I/O error is latched. */
+    if (dhara_priv_data->resuming && dhara_priv_data->resume_io_err != ESP_OK) {
+        return 0;
+    }
     bool is_free_status = true;
     esp_err_t ret = ESP_OK;
 #ifdef CONFIG_NAND_FLASH_ENABLE_BDL
@@ -430,6 +472,7 @@ int dhara_nand_is_free(const struct dhara_nand *n, dhara_page_t p)
 #endif
 
     if (ret != ESP_OK) {
+        dhara_record_resume_io_error(dhara_priv_data, ret);
         return 0;
     }
     if (is_free_status == true) {

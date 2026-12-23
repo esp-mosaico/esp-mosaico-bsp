@@ -40,16 +40,26 @@ esp_err_t spi_nand_flash_init_device(spi_nand_flash_config_t *config, spi_nand_f
     ret = nand_wl_attach_ops(*handle);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to attach wear-leveling operations");
+        goto fail;
     }
 
     if ((*handle)->ops->init == NULL) {
         ESP_LOGE(TAG, "Failed to initialize spi_nand_ops");
         ret = ESP_FAIL;
-        return ret;
+        goto fail;
     }
-    (*handle)->ops->init(*handle, NULL);
+    ret = (*handle)->ops->init(*handle, NULL);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize wear-leveling layer");
+        goto fail;
+    }
 
     return ESP_OK;
+
+fail:
+    spi_nand_flash_deinit_device(*handle);
+    *handle = NULL;
+    return ret;
 #endif // CONFIG_NAND_FLASH_ENABLE_BDL
 }
 
