@@ -7,7 +7,7 @@ idf_component_register(
 )
 
 # Fault injection for test_nand_copy_faults.c; the wrappers pass through when no test is active.
-foreach(symbol nand_copy nand_prog nand_read nand_mark_bad spi_nand_read_page spi_nand_program_load spi_nand_program_execute
-               spi_nand_erase_block dhara_map_read dhara_journal_read_meta dhara_nand_read)
+foreach(symbol nand_copy nand_prog nand_read nand_mark_bad nand_is_bad spi_nand_read_page spi_nand_program_load spi_nand_program_execute
+               spi_nand_erase_block spi_nand_read_register spi_nand_reset dhara_map_read dhara_journal_read_meta dhara_nand_read)
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${symbol}")
 endforeach()
