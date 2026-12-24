@@ -1,0 +1,12 @@
+menu "Magnetic Wall Example"
+
+    config MAGNETIC_WALL_ESPNOW_CHANNEL
+        int "ESP-NOW Wi-Fi channel"
+        range 1 13
+        default 11
+        help
+            Fixed 2.4 GHz Wi-Fi channel shared by all boards running this example.
+            Channels 1-11 are globally legal; channels 12-13 configure regulatory
+            country "CN" automatically and should only be used where permitted.
+
+endmenu

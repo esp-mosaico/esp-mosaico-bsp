@@ -1,0 +1,8 @@
+version: "0.1.0"
+description: Portable C magnetic wall layout solver for ESP-Mosaico multi-screen assemblies
+license: Apache-2.0
+
+dependencies:
+  idf: ">=5.5"
+  mosaico_interaction:
+    override_path: ../mosaico_interaction

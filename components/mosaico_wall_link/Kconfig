@@ -1,0 +1,11 @@
+menu "ESP-Mosaico wall link"
+
+config WALL_LINK_IMU_FLIP_X
+    bool "Invert the accelerometer X axis"
+    default n
+    help
+        The picture follows gravity assuming +X points to the panel's right
+        edge. Enable if a board reports the left edge when its right edge
+        points up.
+
+endmenu
