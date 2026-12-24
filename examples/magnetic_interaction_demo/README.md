@@ -155,7 +155,7 @@ separation cleared the contact masks and session, and a second contact committed
 a new session on both peers. The protocol-driven Energy Relay handoff was also
 visually accepted on the same two-board setup. Packet-loss and stale-peer
 recovery remain covered by session tests rather than this hardware run.
-Protocol v5 covers every cardinal edge pairing in component tests. The mesh
+Protocol v6 covers every cardinal edge pairing in component tests. The mesh
 topology payload carries a per-origin boot identity and the routed Energy Relay
 payload is version 5. The receiver acknowledges a handoff as soon as it accepts
 the ball; the sender keeps the ball visible at the seam until that acknowledgement

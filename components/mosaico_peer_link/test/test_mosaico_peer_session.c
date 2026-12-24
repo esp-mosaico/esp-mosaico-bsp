@@ -12,7 +12,7 @@
 
 #define DEVICE_A_ID 0x020000000001ULL
 #define DEVICE_B_ID 0x020000000002ULL
-#define MAX_RECORDED_EVENTS 32
+#define MAX_RECORDED_EVENTS 16
 
 typedef struct {
     mosaico_peer_session_event_t events[MAX_RECORDED_EVENTS];
@@ -56,6 +56,7 @@ static mosaico_peer_message_t message_from_event(
     return (mosaico_peer_message_t) {
         .type = event->message_type,
         .source_id = source_id,
+        .source_boot_id = (uint32_t)source_id,
         .target_id = event->target_id,
         .session_id = event->session_id,
         .local_edge = event->local_edge,
@@ -207,6 +208,7 @@ TEST_CASE("ambiguous local edges do not guess a peer mapping", "[mosaico_peer]")
     const mosaico_peer_message_t claim = {
         .type = MOSAICO_PEER_MSG_CONTACT_CLAIM,
         .source_id = DEVICE_B_ID,
+        .source_boot_id = (uint32_t)DEVICE_B_ID,
         .session_id = 0x1234,
         .local_edge = MOSAICO_EDGE_LEFT,
         .peer_edge = MOSAICO_EDGE_NONE,
@@ -245,6 +247,7 @@ TEST_CASE("committed edges do not make one new edge ambiguous", "[mosaico_peer]"
                 &manager.slots[committed_edges[i] - MOSAICO_EDGE_TOP];
             slot->state = MOSAICO_PEER_SESSION_COMMITTED;
             slot->peer_id = DEVICE_A_ID;
+            slot->peer_boot_id = (uint32_t)DEVICE_A_ID;
             slot->session_id = 0x1000 + i;
             slot->peer_edge = opposite_edge(committed_edges[i]);
             slot->attached_notified = true;
@@ -252,6 +255,7 @@ TEST_CASE("committed edges do not make one new edge ambiguous", "[mosaico_peer]"
         const mosaico_peer_message_t claim = {
             .type = MOSAICO_PEER_MSG_CONTACT_CLAIM,
             .source_id = DEVICE_A_ID,
+            .source_boot_id = (uint32_t)DEVICE_A_ID,
             .session_id = 0x2345,
             .local_edge = MOSAICO_EDGE_TOP,
             .peer_edge = MOSAICO_EDGE_NONE,
@@ -280,6 +284,7 @@ TEST_CASE("directed session frames require both negotiated edges", "[mosaico_pee
     const mosaico_peer_message_t ack = {
         .type = MOSAICO_PEER_MSG_CONTACT_ACK,
         .source_id = DEVICE_B_ID,
+        .source_boot_id = (uint32_t)DEVICE_B_ID,
         .target_id = DEVICE_A_ID,
         .session_id = 0x1234,
         .local_edge = MOSAICO_EDGE_TOP,
@@ -417,4 +422,67 @@ TEST_CASE("stale committed peer detaches and renegotiates", "[mosaico_peer]")
     TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_CLAIMING, slot->state);
     TEST_ASSERT_NOT_NULL(latest_send(
         &recorder_a, MOSAICO_PEER_MSG_CONTACT_CLAIM));
+}
+
+TEST_CASE("app_decides mode pairs only expected neighbor and handles reboot", "[mosaico_peer]")
+{
+    mosaico_peer_session_manager_t a, b;
+    event_recorder_t ra = {0}, rb = {0};
+    mosaico_peer_session_config_t cfg = MOSAICO_PEER_SESSION_CONFIG_DEFAULT();
+    cfg.app_decides = true;
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_init(&a, DEVICE_A_ID, &cfg, record_event, &ra));
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_init(&b, DEVICE_B_ID, &cfg, record_event, &rb));
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_local_contact(&a, MOSAICO_EDGE_RIGHT, 0, 10));
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_local_contact(&b, MOSAICO_EDGE_LEFT, 0, 10));
+    TEST_ASSERT_NULL(latest_send(&ra, MOSAICO_PEER_MSG_CONTACT_CLAIM));
+
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_expect_neighbor(&a, MOSAICO_EDGE_RIGHT, DEVICE_B_ID, MOSAICO_EDGE_LEFT, 15));
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_expect_neighbor(&b, MOSAICO_EDGE_LEFT, DEVICE_A_ID, MOSAICO_EDGE_RIGHT, 15));
+    const mosaico_peer_message_t wrong = {
+        .type = MOSAICO_PEER_MSG_CONTACT_CLAIM, .source_id = 0x020000000099ULL, .target_id = DEVICE_A_ID,
+        .source_boot_id = 42, .session_id = 0x55, .local_edge = MOSAICO_EDGE_LEFT, .peer_edge = MOSAICO_EDGE_RIGHT, .relative_rotation = 0,
+    };
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_receive(&a, &wrong, 16));
+    TEST_ASSERT_NULL(latest_send(&ra, MOSAICO_PEER_MSG_CONTACT_ACK));
+
+    complete_handshake(&a, &ra, &b, &rb);
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_COMMITTED, mosaico_peer_session_get(&a, MOSAICO_EDGE_RIGHT)->state);
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_COMMITTED, mosaico_peer_session_get(&b, MOSAICO_EDGE_LEFT)->state);
+
+    mosaico_peer_message_t reboot = message_from_event(DEVICE_B_ID, latest_send(&rb, MOSAICO_PEER_MSG_CONTACT_CLAIM));
+    reboot.source_boot_id = 99;
+    reboot.session_id = 0x9999;
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_receive(&a, &reboot, 50));
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_CLAIMING, mosaico_peer_session_get(&a, MOSAICO_EDGE_RIGHT)->state);
+
+    TEST_ASSERT_EQUAL(ESP_OK, mosaico_peer_session_forget_neighbor(&b, MOSAICO_EDGE_LEFT, 60));
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_RELEASING, mosaico_peer_session_get(&b, MOSAICO_EDGE_LEFT)->state);
+}
+
+TEST_CASE("automatic pairing ignores app-only controls and stale releases", "[mosaico_peer]")
+{
+    mosaico_peer_session_manager_t a, b;
+    event_recorder_t ra, rb;
+    initialize_pair_edges(&a, &ra, &b, &rb, MOSAICO_EDGE_RIGHT, MOSAICO_EDGE_RIGHT);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, mosaico_peer_session_expect_neighbor(
+        &a, MOSAICO_EDGE_RIGHT, DEVICE_B_ID, MOSAICO_EDGE_LEFT, 11));
+    complete_handshake(&a, &ra, &b, &rb);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      mosaico_peer_session_forget_neighbor(&a, MOSAICO_EDGE_RIGHT, 25));
+    TEST_ESP_OK(mosaico_peer_session_local_contact(&a, MOSAICO_EDGE_RIGHT, 0, 26));
+    const mosaico_peer_session_slot_t *slot = mosaico_peer_session_get(&a, MOSAICO_EDGE_RIGHT);
+    TEST_ASSERT_EQUAL_UINT16(180, slot->relative_rotation);
+    mosaico_peer_message_t old = message_from_event(
+        DEVICE_B_ID, latest_send(&rb, MOSAICO_PEER_MSG_CONTACT_COMMIT));
+    old.type = MOSAICO_PEER_MSG_CONTACT_RELEASE;
+    old.source_boot_id++;
+    TEST_ESP_OK(mosaico_peer_session_receive(&a, &old, 27));
+    old.source_boot_id = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, mosaico_peer_session_receive(&a, &old, 28));
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_COMMITTED, slot->state);
+
+    /* The first topology sync is triggered by ATTACHED, so COMMIT must precede it. */
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_EVENT_ATTACHED, ra.events[ra.count - 1].type);
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_MSG_CONTACT_COMMIT, ra.events[ra.count - 2].message_type);
+    TEST_ASSERT_EQUAL(MOSAICO_PEER_SESSION_EVENT_SEND, ra.events[ra.count - 2].type);
 }

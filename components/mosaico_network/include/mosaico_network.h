@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define MOSAICO_NETWORK_APP_PAYLOAD_SIZE 64
+#define MOSAICO_NETWORK_APP_PAYLOAD_SIZE 128
 #define MOSAICO_NETWORK_DEFAULT_TASK_STACK_SIZE 5120
 
 typedef struct mosaico_network *mosaico_network_handle_t;
@@ -64,6 +64,7 @@ typedef struct {
     uint16_t service_id;
     uint8_t payload_len;
     uint8_t payload[MOSAICO_NETWORK_APP_PAYLOAD_SIZE];
+    int64_t rx_us; /**< Local timestamp of the final hop. */
 } mosaico_network_message_t;
 
 typedef struct {
@@ -96,6 +97,9 @@ typedef struct {
     uint32_t network_id;
     bool manage_wifi;
     uint8_t channel;
+    char country[3];
+    uint8_t copies;
+    bool fixed_rate_6m;
     uint8_t receive_queue_depth;
     uint16_t worker_stack_size;
     uint16_t task_stack_size;
@@ -108,12 +112,19 @@ typedef struct {
     mosaico_network_event_cb_t event_cb;
     mosaico_network_raw_message_cb_t raw_message_cb;
     void *user_ctx;
+    /** Optional nonblocking data sink on the receive worker, in place of MESSAGE_RECEIVED.
+     * Copy the message before returning true. False withholds a unicast ACK for retry.
+     * NULL uses the normal event queue. Do not stop the network from this callback. */
+    bool (*message_admit)(const mosaico_network_message_t *message, void *user_ctx);
 } mosaico_network_config_t;
 
 #define MOSAICO_NETWORK_CONFIG_DEFAULT() { \
     .network_id = MOSAICO_PEER_DEFAULT_NETWORK_ID, \
     .manage_wifi = true, \
     .channel = 1, \
+    .country = "", \
+    .copies = 1, \
+    .fixed_rate_6m = false, \
     .receive_queue_depth = 32, \
     .worker_stack_size = 4096, \
     .task_stack_size = MOSAICO_NETWORK_DEFAULT_TASK_STACK_SIZE, \
@@ -126,6 +137,7 @@ typedef struct {
     .event_cb = NULL, \
     .raw_message_cb = NULL, \
     .user_ctx = NULL, \
+    .message_admit = NULL, \
 }
 
 /** Start one network instance and take ownership according to @c manage_wifi. */
@@ -133,7 +145,8 @@ esp_err_t mosaico_network_start(
     const mosaico_network_config_t *config,
     mosaico_network_handle_t *out_handle);
 
-/** Stop the instance. Do not call this function from an event callback. */
+/** Stop after all application calls have returned. Do not call from callbacks.
+ * The handle is consumed even when transport teardown reports an error. */
 esp_err_t mosaico_network_stop(mosaico_network_handle_t handle);
 
 /** Report one debounced physical edge contact or release. */
@@ -142,6 +155,25 @@ esp_err_t mosaico_network_set_contact(
     mosaico_edge_t local_edge,
     bool present,
     uint32_t timestamp_ms);
+
+/** Pair @p local_edge only with @p peer_id on @p peer_edge in app-decides mode. */
+esp_err_t mosaico_network_expect_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge,
+    uint64_t peer_id,
+    mosaico_edge_t peer_edge);
+
+/** Drop an expected neighbor on @p local_edge and release any live session. */
+esp_err_t mosaico_network_forget_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge);
+
+/** Broadcast one application-defined raw game-event payload over ESP-NOW. */
+esp_err_t mosaico_network_send_raw(
+    mosaico_network_handle_t handle,
+    const void *payload,
+    size_t payload_len,
+    uint8_t copies);
 
 /** Queue a reliable routed unicast. Completion is reported as an event. */
 esp_err_t mosaico_network_send(

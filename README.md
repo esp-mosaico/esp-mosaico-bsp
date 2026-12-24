@@ -105,8 +105,8 @@ File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overr
 | [`esp-mosaico-bsp`](components/esp-mosaico-bsp) | Board-level display, touch, audio, sensors, storage, power, input, and expansion-slot APIs |
 | [`mosaico_module_mgr`](components/mosaico_module_mgr) | Expansion-module discovery, descriptor validation, and exclusive slot lifecycle management |
 | [`mosaico_interaction`](components/mosaico_interaction) | Hardware-independent magnetic classification, topology, and game primitives |
-| [`mosaico_peer_link`](components/mosaico_peer_link) | ESP-NOW transport, contact-session negotiation, and topology propagation |
-| [`mosaico_network`](components/mosaico_network) | High-level multi-device topology, routing, and application messaging service |
+| [`mosaico_peer_link`](components/mosaico_peer_link) | ESP-NOW peer transport, contact-session negotiation (including application-decided pairing), and topology propagation |
+| [`mosaico_network`](components/mosaico_network) | High-level multi-device topology and application messaging service |
 
 ### Expansion modules
 

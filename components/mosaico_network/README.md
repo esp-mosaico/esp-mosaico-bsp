@@ -3,8 +3,8 @@
 `mosaico_network` combines the ESP-NOW transport, magnetic neighbor sessions,
 link-state topology synchronization, shortest-path routing, and application
 messages behind one API. Applications report confirmed physical contacts and
-receive topology or application events; they do not need to run protocol tick
-tasks or forward topology records themselves.
+receive topology or application events. The service runs protocol timers and
+forwards topology records.
 
 The service supports up to 16 devices. A valid topology is a connected,
 non-overlapping arrangement on the cardinal grid with at most one neighbor on
@@ -48,12 +48,35 @@ void app_edge_changed(mosaico_edge_t edge, bool present, uint32_t timestamp_ms)
 }
 ```
 
-Use `mosaico_network_send()` for a routed unicast and
-`mosaico_network_broadcast()` for one delivery to every reachable node. A
-service ID separates application protocols. The current application payload
-limit is 64 bytes. Unicast uses end-to-end acknowledgement and bounded retries;
-the sender receives `MOSAICO_NETWORK_EVENT_MESSAGE_DELIVERED` or
-`MOSAICO_NETWORK_EVENT_MESSAGE_FAILED`. Broadcast delivery is best effort.
+Use `mosaico_network_send()` for a routed unicast or
+`mosaico_network_broadcast()` for best-effort broadcast. The application
+payload is **0 to 128 bytes**. A service ID separates application protocols.
+Peer v6 sends each routed frame in one ESP-NOW packet containing a 43-byte
+peer header, a 36-byte network header and the actual application data.
+An ACK is 79 bytes and a full message is 207 bytes.
+
+Unicast uses bounded retries. If the radio is busy on the initial submission,
+the message retains its pending slot for retry. An `ESP_OK` return indicates
+acceptance for sending. A delivery ACK means that the destination
+accepted the message into its receive queue. A full queue withholds the ACK
+so the sender can retry through every hop. The destination acknowledges an
+already accepted retry without queuing another copy while its ID is cached.
+Up to eight unicasts may await acknowledgement. If the pending table is
+full, `mosaico_network_send()` returns `ESP_ERR_NO_MEM` without queuing the
+message. Retry after an outstanding delivery finishes.
+The sender reports `MOSAICO_NETWORK_EVENT_MESSAGE_DELIVERED` or
+`MOSAICO_NETWORK_EVENT_MESSAGE_FAILED` through the event callback.
+
+By default, supply `event_cb` to receive messages. Set `message_admit` to
+deliver application data directly to a nonblocking sink on the receive worker
+in place of `MOSAICO_NETWORK_EVENT_MESSAGE_RECEIVED`. Copy the data before
+returning true. Return false when the sink cannot accept it. Keep `event_cb`
+for topology and delivery events. Stop the network outside callbacks after
+all application calls have returned.
+
+The peer receive queues, event queue and network context (including pending
+retries and topology records) prefer byte-accessible PSRAM. They fall back to
+internal RAM when needed. Queue control blocks and mutexes remain internal.
 
 Every start creates a nonzero boot identity. Application duplicate suppression
 uses the source device, boot identity, and message ID, so a restarted sender can
@@ -68,23 +91,24 @@ is a transport-context debug hook and may run concurrently.
 
 The default `manage_wifi = true` starts Wi-Fi STA on the configured fixed
 channel without connecting to an access point. Set `manage_wifi = false` when
-the application already owns a started Wi-Fi driver; startup then verifies that
-the existing primary channel matches `channel` and does not change Wi-Fi mode or
-channel.
+the application already owns a started Wi-Fi driver. Startup verifies that the
+existing primary channel matches `channel` and leaves the Wi-Fi mode unchanged.
 
 ## Assembly behavior
 
-Attach one new seam at a time and wait for the neighbor-attached event before
+In automatic pairing mode, attach one new seam at a time and wait for the neighbor-attached event before
 adding another seam to either device. Once identified, devices may form lines,
 branches, cycles, grids, and rotated combinations. If several unidentified
 neighbors are already present on one device, the magnetic edge observations do
 not contain enough information to associate a radio identity with a physical
-edge; the session manager rejects the ambiguous claim instead of guessing.
+edge. The session manager rejects the ambiguous claim.
+
+With `session.app_decides = true`, supply the expected peer and its physical
+edge with `mosaico_network_expect_neighbor()` and report the local contact.
+Use `mosaico_network_forget_neighbor()` to withdraw an expectation.
 
 ## Validation boundary
 
-`tools/simulate_mosaico_topologies.py` exhaustively reconstructs all 9,910 fixed
-nine-cell grid shapes with four rotation assignments per shape. This public
-release does not include the internal protocol Unity test applications.
-Nine-device RF capacity, enclosure variation, and visual continuity remain
-unconfirmed until the nine-board procedure is completed.
+The Unity tests in `../mosaico_peer_link/test` exercise handshake, wire
+length, topology, restart and routing behavior. Verify RF capacity, enclosure
+variation and visual continuity on a physical assembly.
