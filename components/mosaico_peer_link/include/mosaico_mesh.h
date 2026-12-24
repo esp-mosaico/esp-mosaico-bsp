@@ -107,6 +107,11 @@ esp_err_t mosaico_mesh_refresh(
     uint32_t now_ms,
     mosaico_mesh_wire_link_t *wire);
 
+size_t mosaico_mesh_export_active(
+    const mosaico_mesh_t *mesh,
+    mosaico_mesh_wire_link_t *out,
+    size_t capacity);
+
 esp_err_t mosaico_mesh_receive(
     mosaico_mesh_t *mesh,
     const mosaico_mesh_wire_link_t *wire,

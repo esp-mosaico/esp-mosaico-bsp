@@ -5,6 +5,7 @@
  */
 
 #include "mosaico_network.h"
+#include "mosaico_peer_link/internal/queue.h"
 
 #include <inttypes.h>
 #include <stddef.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -50,6 +52,7 @@ _Static_assert(sizeof(network_wire_message_t) == MOSAICO_PEER_PAYLOAD_SIZE,
 typedef struct {
     bool active;
     uint64_t peer_id;
+    uint32_t boot_id;
     uint32_t session_id;
     mosaico_edge_t local_edge;
     mosaico_edge_t peer_edge;
@@ -64,6 +67,7 @@ typedef struct {
 
 typedef struct {
     bool active;
+    bool submitting;
     uint8_t retries;
     uint32_t last_tx_ms;
     network_wire_message_t wire;
@@ -72,14 +76,16 @@ typedef struct {
 struct mosaico_network {
     SemaphoreHandle_t lock;
     SemaphoreHandle_t session_lock;
-    QueueHandle_t event_queue;
-    TaskHandle_t task;
+    mosaico_queue_t event_queue;
+    TaskHandle_t task, rx_task;
     mosaico_network_config_t config;
     mosaico_peer_session_manager_t sessions;
     mosaico_mesh_t mesh;
     network_neighbor_t neighbors[MOSAICO_MESH_EDGE_COUNT];
     recent_message_t recent[MOSAICO_NETWORK_RECENT_COUNT];
     pending_message_t pending[MOSAICO_NETWORK_PENDING_COUNT];
+    /* Scratch buffer for attach-time topology sync; serialized exclusively by session_lock. */
+    mosaico_mesh_wire_link_t sync_links[MOSAICO_MESH_MAX_NODES * MOSAICO_MESH_EDGE_COUNT];
     size_t recent_next;
     uint32_t boot_id;
     uint32_t next_message_id;
@@ -111,19 +117,21 @@ static void fill_snapshot_locked(
     };
 }
 
-static void queue_event(
+static bool queue_event(
     mosaico_network_handle_t handle,
     mosaico_network_event_t *event)
 {
     if (!handle->config.event_cb) {
-        return;
+        return false;
     }
     xSemaphoreTake(handle->lock, portMAX_DELAY);
     fill_snapshot_locked(handle, &event->snapshot);
     xSemaphoreGive(handle->lock);
-    if (xQueueSend(handle->event_queue, event, 0) != pdTRUE) {
+    if (xQueueSend(handle->event_queue.handle, event, 0) != pdTRUE) {
         ESP_LOGW(TAG, "event queue full: type=%u", (unsigned)event->type);
+        return false;
     }
+    return true;
 }
 
 static void dispatch_events(mosaico_network_handle_t handle)
@@ -132,7 +140,10 @@ static void dispatch_events(mosaico_network_handle_t handle)
         return;
     }
     mosaico_network_event_t event;
-    while (xQueueReceive(handle->event_queue, &event, 0) == pdTRUE) {
+    for (size_t i = 0; i < MOSAICO_NETWORK_EVENT_QUEUE_DEPTH; ++i) {
+        if (xQueueReceive(handle->event_queue.handle, &event, 0) != pdTRUE) {
+            break;
+        }
         handle->config.event_cb(&event, handle->config.user_ctx);
     }
 }
@@ -211,11 +222,13 @@ static bool direct_message_matches(
     const mosaico_peer_message_t *message)
 {
     return neighbor->session_id == message->session_id &&
+        neighbor->boot_id == message->source_boot_id &&
+        neighbor->relative_rotation == message->relative_rotation &&
         neighbor->local_edge == message->peer_edge &&
         neighbor->peer_edge == message->local_edge;
 }
 
-static bool remember_message_locked(
+static bool message_seen_locked(
     mosaico_network_handle_t handle,
     uint64_t origin_id,
     uint32_t message_boot_id,
@@ -225,9 +238,18 @@ static bool remember_message_locked(
         if (handle->recent[i].origin_id == origin_id &&
             handle->recent[i].message_boot_id == message_boot_id &&
             handle->recent[i].message_id == message_id) {
-            return false;
+            return true;
         }
     }
+    return false;
+}
+
+static void remember_message_locked(
+    mosaico_network_handle_t handle,
+    uint64_t origin_id,
+    uint32_t message_boot_id,
+    uint32_t message_id)
+{
     handle->recent[handle->recent_next] = (recent_message_t) {
         .origin_id = origin_id,
         .message_boot_id = message_boot_id,
@@ -235,7 +257,6 @@ static bool remember_message_locked(
     };
     handle->recent_next =
         (handle->recent_next + 1U) % MOSAICO_NETWORK_RECENT_COUNT;
-    return true;
 }
 
 static esp_err_t route_wire_message(
@@ -287,8 +308,8 @@ static void receive_app_message(
     const mosaico_peer_message_t *message)
 {
     const size_t header_size = offsetof(network_wire_message_t, payload);
-    if (message->payload_len < header_size) {
-        ESP_LOGW(TAG, "application frame is too short: length=%u",
+    if (message->payload_len < header_size || message->payload_len > sizeof(network_wire_message_t)) {
+        ESP_LOGW(TAG, "invalid application frame length=%u",
                  message->payload_len);
         return;
     }
@@ -302,13 +323,12 @@ static void receive_app_message(
         wire.service_id == 0 || wire.message_id == 0 ||
         wire.topology_id == 0 || wire.message_boot_id == 0 ||
         wire.origin_id == 0 ||
-        ((wire.flags & MOSAICO_NETWORK_APP_ACK) != 0 && wire.payload_len != 0)) {
+        ((wire.flags & MOSAICO_NETWORK_APP_ACK) != 0 && (wire.payload_len != 0 || !wire.destination_id))) {
         ESP_LOGW(TAG, "rejected invalid application frame");
         return;
     }
 
-    bool accepted = false;
-    bool deliver = false;
+    bool duplicate = false;
     bool topology_valid = false;
     uint64_t local_id = 0;
     mosaico_network_event_t delivery_event = {0};
@@ -323,6 +343,7 @@ static void receive_app_message(
         for (size_t i = 0; i < MOSAICO_NETWORK_PENDING_COUNT; ++i) {
             pending_message_t *pending = &handle->pending[i];
             if (pending->active &&
+                pending->wire.topology_id == wire.topology_id &&
                 pending->wire.message_id == wire.message_id &&
                 pending->wire.message_boot_id == wire.message_boot_id &&
                 pending->wire.destination_id == wire.origin_id &&
@@ -341,11 +362,9 @@ static void receive_app_message(
                 break;
             }
         }
-    } else if (topology_valid) {
-        accepted = remember_message_locked(
+    } else if (topology_valid && (wire.destination_id == 0 || wire.destination_id == local_id)) {
+        duplicate = message_seen_locked(
             handle, wire.origin_id, wire.message_boot_id, wire.message_id);
-        deliver =
-            (wire.destination_id == 0 || wire.destination_id == local_id);
     }
     xSemaphoreGive(handle->lock);
     if (delivery_ready) {
@@ -359,7 +378,36 @@ static void receive_app_message(
         }
         return;
     }
-    if (topology_valid && wire.destination_id == local_id) {
+    if (!topology_valid || (duplicate && wire.destination_id == 0)) {
+        return;
+    }
+    /* Only the destination deduplicates reliable messages. A retry must cross
+     * intermediate nodes again when either the last hop or its ACK was lost. */
+    if (!duplicate && (wire.destination_id == 0 || wire.destination_id == local_id)) {
+        mosaico_network_event_t event = {
+            .type = MOSAICO_NETWORK_EVENT_MESSAGE_RECEIVED,
+            .data.message = {
+                .source_id = wire.origin_id,
+                .destination_id = wire.destination_id,
+                .service_id = wire.service_id,
+                .payload_len = wire.payload_len,
+                .rx_us = message->rx_us,
+            },
+        };
+        memcpy(event.data.message.payload, wire.payload, wire.payload_len);
+        /* The single receive worker serializes admission. Never invoke a user
+         * callback under the mesh lock or acknowledge a full receive queue. */
+        const bool admitted = handle->config.message_admit ?
+            handle->config.message_admit(&event.data.message, handle->config.user_ctx) :
+            queue_event(handle, &event);
+        if (!admitted && wire.destination_id != 0) {
+            return;
+        }
+        xSemaphoreTake(handle->lock, portMAX_DELAY);
+        remember_message_locked(handle, wire.origin_id, wire.message_boot_id, wire.message_id);
+        xSemaphoreGive(handle->lock);
+    }
+    if (wire.destination_id == local_id) {
         network_wire_message_t ack = {
             .version = MOSAICO_NETWORK_APP_VERSION,
             .flags = MOSAICO_NETWORK_APP_ACK,
@@ -377,9 +425,6 @@ static void receive_app_message(
                      " error=%s", ack.destination_id, esp_err_to_name(ack_ret));
         }
     }
-    if (!accepted) {
-        return;
-    }
     if (wire.ttl > 1 && wire.destination_id != local_id) {
         wire.ttl--;
         const esp_err_t ret = route_wire_message(
@@ -388,19 +433,6 @@ static void receive_app_message(
             ESP_LOGW(TAG, "application forward failed: destination=%012" PRIx64
                      " error=%s", wire.destination_id, esp_err_to_name(ret));
         }
-    }
-    if (deliver) {
-        mosaico_network_event_t event = {
-            .type = MOSAICO_NETWORK_EVENT_MESSAGE_RECEIVED,
-            .data.message = {
-                .source_id = wire.origin_id,
-                .destination_id = wire.destination_id,
-                .service_id = wire.service_id,
-                .payload_len = wire.payload_len,
-            },
-        };
-        memcpy(event.data.message.payload, wire.payload, wire.payload_len);
-        queue_event(handle, &event);
     }
 }
 
@@ -412,9 +444,10 @@ static void receive_peer_message(
 {
     (void)source_mac;
     mosaico_network_handle_t handle = user_ctx;
-    if (!handle->running || message->source_id == handle->mesh.local_id) {
+    if (!__atomic_load_n(&handle->running, __ATOMIC_ACQUIRE) || message->source_id == handle->mesh.local_id) {
         return;
     }
+    __atomic_store_n(&handle->rx_task, xTaskGetCurrentTaskHandle(), __ATOMIC_RELEASE);
     if (message->type == MOSAICO_PEER_MSG_DIAGNOSTIC ||
         message->type == MOSAICO_PEER_MSG_GAME_EVENT) {
         if (handle->config.raw_message_cb) {
@@ -512,6 +545,7 @@ static void session_event_callback(
             handle->neighbors[index] = (network_neighbor_t) {
                 .active = true,
                 .peer_id = event->peer_id,
+                .boot_id = handle->sessions.slots[index].peer_boot_id,
                 .session_id = event->session_id,
                 .local_edge = event->local_edge,
                 .peer_edge = event->peer_edge,
@@ -538,6 +572,28 @@ static void session_event_callback(
     }
     if (ret == ESP_OK) {
         flood_mesh_link(handle, &wire, 0);
+        if (event->type == MOSAICO_PEER_SESSION_EVENT_ATTACHED) {
+            network_neighbor_t joined = {0};
+            size_t active_count = 0;
+            /* Invoked under handle->session_lock, which serializes handle->sync_links access. */
+            xSemaphoreTake(handle->lock, portMAX_DELAY);
+            if (handle->neighbors[index].active) {
+                joined = handle->neighbors[index];
+                active_count = mosaico_mesh_export_active(
+                    &handle->mesh, handle->sync_links,
+                    sizeof(handle->sync_links) / sizeof(handle->sync_links[0]));
+            }
+            xSemaphoreGive(handle->lock);
+            for (size_t i = 0; i < active_count; ++i) {
+                if (handle->sync_links[i].origin_id == wire.origin_id &&
+                    handle->sync_links[i].local_edge == wire.local_edge) {
+                    continue;
+                }
+                (void)send_to_neighbor(
+                    MOSAICO_PEER_MSG_TOPOLOGY_SYNC, &joined,
+                    &handle->sync_links[i], sizeof(handle->sync_links[i]));
+            }
+        }
     }
 
     mosaico_network_event_t network_event = {
@@ -562,22 +618,75 @@ static void session_event_callback(
     }
 }
 
+/* Copy only the current item onto the task stack. Release the mesh lock before
+ * calling the transport or queuing an event, both of which can take that lock. */
+static void retry_pending_messages(mosaico_network_handle_t handle)
+{
+    xSemaphoreTake(handle->lock, portMAX_DELAY);
+    for (size_t i = 0; i < MOSAICO_NETWORK_PENDING_COUNT; ++i) {
+        pending_message_t *pending = &handle->pending[i];
+        if (!pending->active || pending->submitting) {
+            continue;
+        }
+        const uint32_t now_ms = network_now_ms();
+        if ((uint32_t)(now_ms - pending->last_tx_ms) < handle->config.app_retry_interval_ms) {
+            continue;
+        }
+
+        const network_wire_message_t wire = pending->wire;
+        const bool stale = wire.topology_id != mosaico_mesh_get_topology_id(&handle->mesh);
+        const bool failed = stale || pending->retries >= handle->config.app_retry_count;
+        if (failed) {
+            pending->active = false;
+        } else {
+            pending->retries++;
+        }
+        xSemaphoreGive(handle->lock);
+        if (failed) {
+            mosaico_network_event_t event = {
+                .type = MOSAICO_NETWORK_EVENT_MESSAGE_FAILED,
+                .data.delivery = {
+                    .destination_id = wire.destination_id,
+                    .message_id = wire.message_id,
+                    .service_id = wire.service_id,
+                    .error = stale ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT,
+                },
+            };
+            queue_event(handle, &event);
+        } else {
+            const esp_err_t ret = route_wire_message(handle, &wire, 0);
+            if (ret != ESP_OK) {
+                ESP_LOGW(TAG, "application retry failed: destination=%012" PRIx64
+                         " error=%s", wire.destination_id, esp_err_to_name(ret));
+            }
+        }
+        xSemaphoreTake(handle->lock, portMAX_DELAY);
+        /* Give the ACK a full interval after submission, even if we waited
+         * for another frame. An ACK may already have freed this slot. */
+        if (!failed && pending->active && pending->wire.message_id == wire.message_id) {
+            pending->last_tx_ms = network_now_ms();
+        }
+    }
+    xSemaphoreGive(handle->lock);
+}
+
 static void network_task(void *arg)
 {
     mosaico_network_handle_t handle = arg;
     TickType_t last_wake = xTaskGetTickCount();
-    while (handle->running) {
-        const uint32_t now_ms = network_now_ms();
+    while (__atomic_load_n(&handle->running, __ATOMIC_ACQUIRE)) {
         xSemaphoreTake(handle->session_lock, portMAX_DELAY);
-        mosaico_peer_session_tick(&handle->sessions, now_ms);
+        mosaico_peer_session_tick(&handle->sessions, network_now_ms());
         xSemaphoreGive(handle->session_lock);
 
+        uint32_t now_ms = network_now_ms();
         if ((uint32_t)(now_ms - handle->last_topology_sync_ms) >=
             handle->config.topology_sync_interval_ms) {
             mosaico_mesh_wire_link_t wires[MOSAICO_MESH_EDGE_COUNT] = {0};
             size_t wire_count = 0;
             bool expired = false;
             xSemaphoreTake(handle->lock, portMAX_DELAY);
+            now_ms = network_now_ms();
             for (size_t edge = 0; edge < MOSAICO_MESH_EDGE_COUNT; ++edge) {
                 if (mosaico_mesh_refresh(
                         &handle->mesh,
@@ -601,55 +710,12 @@ static void network_task(void *arg)
             }
         }
 
-        network_wire_message_t retries[MOSAICO_NETWORK_PENDING_COUNT] = {0};
-        mosaico_network_event_t failures[MOSAICO_NETWORK_PENDING_COUNT] = {0};
-        size_t retry_count = 0;
-        size_t failure_count = 0;
-        xSemaphoreTake(handle->lock, portMAX_DELAY);
-        const uint32_t topology_id = mosaico_mesh_get_topology_id(&handle->mesh);
-        for (size_t i = 0; i < MOSAICO_NETWORK_PENDING_COUNT; ++i) {
-            pending_message_t *pending = &handle->pending[i];
-            if (!pending->active ||
-                (uint32_t)(now_ms - pending->last_tx_ms) <
-                    handle->config.app_retry_interval_ms) {
-                continue;
-            }
-            if (pending->wire.topology_id != topology_id ||
-                pending->retries >= handle->config.app_retry_count) {
-                failures[failure_count++] = (mosaico_network_event_t) {
-                    .type = MOSAICO_NETWORK_EVENT_MESSAGE_FAILED,
-                    .data.delivery = {
-                        .destination_id = pending->wire.destination_id,
-                        .message_id = pending->wire.message_id,
-                        .service_id = pending->wire.service_id,
-                        .error = pending->wire.topology_id != topology_id ?
-                            ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT,
-                    },
-                };
-                memset(pending, 0, sizeof(*pending));
-                continue;
-            }
-            pending->retries++;
-            pending->last_tx_ms = now_ms;
-            retries[retry_count++] = pending->wire;
-        }
-        xSemaphoreGive(handle->lock);
-        for (size_t i = 0; i < retry_count; ++i) {
-            const esp_err_t ret = route_wire_message(handle, &retries[i], 0);
-            if (ret != ESP_OK) {
-                ESP_LOGW(TAG, "application retry failed: destination=%012" PRIx64
-                         " error=%s", retries[i].destination_id,
-                         esp_err_to_name(ret));
-            }
-        }
-        for (size_t i = 0; i < failure_count; ++i) {
-            queue_event(handle, &failures[i]);
-        }
+        retry_pending_messages(handle);
         dispatch_events(handle);
         xTaskDelayUntil(
             &last_wake, pdMS_TO_TICKS(MOSAICO_NETWORK_TASK_PERIOD_MS));
     }
-    handle->task = NULL;
+    __atomic_store_n(&handle->task, NULL, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
 }
 
@@ -664,19 +730,22 @@ esp_err_t mosaico_network_start(
     ESP_RETURN_ON_FALSE(
         active.network_id != 0 && active.channel >= 1 && active.channel <= 14 &&
         active.receive_queue_depth > 0 && active.worker_stack_size >= 2048 &&
-        active.task_stack_size >= 3072 && active.topology_sync_interval_ms > 0 &&
+        active.task_stack_size >= 3072 && active.task_priority < configMAX_PRIORITIES &&
+        active.topology_sync_interval_ms > 0 &&
         active.app_retry_interval_ms > 0 && active.app_retry_count > 0,
         ESP_ERR_INVALID_ARG, TAG, "invalid network configuration");
 
-    mosaico_network_handle_t handle = calloc(1, sizeof(*handle));
+    /* The topology, sync snapshot, deduplication history and reliable sends
+     * share this task-only context. FreeRTOS allocates the mutexes separately. */
+    mosaico_network_handle_t handle = heap_caps_calloc_prefer(
+        1, sizeof(*handle), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_NO_MEM, TAG,
                         "allocate network context failed");
     handle->config = active;
     handle->lock = xSemaphoreCreateMutex();
     handle->session_lock = xSemaphoreCreateMutex();
-    handle->event_queue = xQueueCreate(
-        MOSAICO_NETWORK_EVENT_QUEUE_DEPTH, sizeof(mosaico_network_event_t));
-    if (!handle->lock || !handle->session_lock || !handle->event_queue) {
+    if (!handle->lock || !handle->session_lock ||
+        !mosaico_queue_init(&handle->event_queue, MOSAICO_NETWORK_EVENT_QUEUE_DEPTH, sizeof(mosaico_network_event_t))) {
         ESP_LOGE(TAG, "create network synchronization failed: error=%s",
                  esp_err_to_name(ESP_ERR_NO_MEM));
         if (handle->lock) {
@@ -685,20 +754,20 @@ esp_err_t mosaico_network_start(
         if (handle->session_lock) {
             vSemaphoreDelete(handle->session_lock);
         }
-        if (handle->event_queue) {
-            vQueueDelete(handle->event_queue);
-        }
-        free(handle);
+        heap_caps_free(handle);
         return ESP_ERR_NO_MEM;
     }
-    const mosaico_peer_link_config_t link_config = {
+    mosaico_peer_link_config_t link_config = {
         .network_id = active.network_id,
         .manage_wifi = active.manage_wifi,
         .channel = active.channel,
+        .copies = active.copies ? active.copies : 1,
+        .fixed_rate_6m = active.fixed_rate_6m,
         .receive_queue_depth = active.receive_queue_depth,
         .worker_stack_size = active.worker_stack_size,
         .worker_priority = active.worker_priority,
     };
+    memcpy(link_config.country, active.country, sizeof(link_config.country));
     esp_err_t ret = mosaico_peer_link_init(
         &link_config, receive_peer_message, handle);
     if (ret != ESP_OK) {
@@ -723,14 +792,14 @@ esp_err_t mosaico_network_start(
                  esp_err_to_name(ret));
         goto fail_transport;
     }
-    handle->running = true;
+    __atomic_store_n(&handle->running, true, __ATOMIC_RELEASE);
     handle->last_topology_sync_ms = network_now_ms() -
         (handle->boot_id % active.topology_sync_interval_ms);
     if (xTaskCreate(
             network_task, "mosaico_network", active.task_stack_size, handle,
             active.task_priority, &handle->task) != pdPASS) {
         ret = ESP_ERR_NO_MEM;
-        handle->running = false;
+        __atomic_store_n(&handle->running, false, __ATOMIC_RELEASE);
         ESP_LOGE(TAG, "create network task failed: error=%s",
                  esp_err_to_name(ret));
         goto fail_transport;
@@ -743,10 +812,10 @@ esp_err_t mosaico_network_start(
 fail_transport:
     (void)mosaico_peer_link_deinit();
 fail:
-    vQueueDelete(handle->event_queue);
+    mosaico_queue_deinit(&handle->event_queue);
     vSemaphoreDelete(handle->session_lock);
     vSemaphoreDelete(handle->lock);
-    free(handle);
+    heap_caps_free(handle);
     return ret;
 }
 
@@ -754,22 +823,25 @@ esp_err_t mosaico_network_stop(mosaico_network_handle_t handle)
 {
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG,
                         "network handle is null");
-    handle->running = false;
-    while (handle->task) {
+    const TaskHandle_t caller = xTaskGetCurrentTaskHandle();
+    ESP_RETURN_ON_FALSE(caller != __atomic_load_n(&handle->task, __ATOMIC_ACQUIRE) &&
+                        caller != __atomic_load_n(&handle->rx_task, __ATOMIC_ACQUIRE),
+                        ESP_ERR_INVALID_STATE, TAG, "cannot stop from a network callback");
+    __atomic_store_n(&handle->running, false, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&handle->task, __ATOMIC_ACQUIRE)) {
         vTaskDelay(1);
     }
     const esp_err_t ret = mosaico_peer_link_deinit();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "stop peer transport failed: error=%s",
                  esp_err_to_name(ret));
-        return ret;
     }
     vSemaphoreDelete(handle->session_lock);
     vSemaphoreDelete(handle->lock);
-    vQueueDelete(handle->event_queue);
-    free(handle);
+    mosaico_queue_deinit(&handle->event_queue);
+    heap_caps_free(handle);
     ESP_LOGI(TAG, "stopped");
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t mosaico_network_set_contact(
@@ -778,7 +850,7 @@ esp_err_t mosaico_network_set_contact(
     bool present,
     uint32_t timestamp_ms)
 {
-    ESP_RETURN_ON_FALSE(handle && handle->running, ESP_ERR_INVALID_STATE, TAG,
+    ESP_RETURN_ON_FALSE(handle && __atomic_load_n(&handle->running, __ATOMIC_ACQUIRE), ESP_ERR_INVALID_STATE, TAG,
                         "network is not running");
     const uint32_t now_ms = timestamp_ms ? timestamp_ms : network_now_ms();
     xSemaphoreTake(handle->session_lock, portMAX_DELAY);
@@ -795,6 +867,47 @@ esp_err_t mosaico_network_set_contact(
     return ret;
 }
 
+esp_err_t mosaico_network_expect_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge,
+    uint64_t peer_id,
+    mosaico_edge_t peer_edge)
+{
+    ESP_RETURN_ON_FALSE(handle && __atomic_load_n(&handle->running, __ATOMIC_ACQUIRE), ESP_ERR_INVALID_STATE, TAG,
+                        "network is not running");
+    xSemaphoreTake(handle->session_lock, portMAX_DELAY);
+    const esp_err_t ret = mosaico_peer_session_expect_neighbor(
+        &handle->sessions, local_edge, peer_id, peer_edge, network_now_ms());
+    xSemaphoreGive(handle->session_lock);
+    return ret;
+}
+
+esp_err_t mosaico_network_forget_neighbor(
+    mosaico_network_handle_t handle,
+    mosaico_edge_t local_edge)
+{
+    ESP_RETURN_ON_FALSE(handle && __atomic_load_n(&handle->running, __ATOMIC_ACQUIRE), ESP_ERR_INVALID_STATE, TAG,
+                        "network is not running");
+    xSemaphoreTake(handle->session_lock, portMAX_DELAY);
+    const esp_err_t ret = mosaico_peer_session_forget_neighbor(
+        &handle->sessions, local_edge, network_now_ms());
+    xSemaphoreGive(handle->session_lock);
+    return ret;
+}
+
+esp_err_t mosaico_network_send_raw(
+    mosaico_network_handle_t handle,
+    const void *payload,
+    size_t payload_len,
+    uint8_t copies)
+{
+    ESP_RETURN_ON_FALSE(handle && __atomic_load_n(&handle->running, __ATOMIC_ACQUIRE), ESP_ERR_INVALID_STATE, TAG,
+                        "network is not running");
+    return mosaico_peer_link_send_broadcast_copies(
+        MOSAICO_PEER_MSG_GAME_EVENT, 0, MOSAICO_EDGE_NONE, MOSAICO_EDGE_NONE, 0,
+        payload, payload_len, copies ? copies : 1);
+}
+
 static esp_err_t send_application_message(
     mosaico_network_handle_t handle,
     uint64_t destination_id,
@@ -802,7 +915,7 @@ static esp_err_t send_application_message(
     const void *payload,
     size_t payload_len)
 {
-    ESP_RETURN_ON_FALSE(handle && handle->running, ESP_ERR_INVALID_STATE, TAG,
+    ESP_RETURN_ON_FALSE(handle && __atomic_load_n(&handle->running, __ATOMIC_ACQUIRE), ESP_ERR_INVALID_STATE, TAG,
                         "network is not running");
     ESP_RETURN_ON_FALSE(service_id != 0 &&
                         payload_len <= MOSAICO_NETWORK_APP_PAYLOAD_SIZE &&
@@ -831,8 +944,9 @@ static esp_err_t send_application_message(
     if (wire.message_id == 0) {
         wire.message_id = ++handle->next_message_id;
     }
-    (void)remember_message_locked(
-        handle, wire.origin_id, wire.message_boot_id, wire.message_id);
+    if (destination_id == 0) {
+        remember_message_locked(handle, wire.origin_id, wire.message_boot_id, wire.message_id);
+    }
     pending_message_t *pending = NULL;
     if (destination_id != 0) {
         for (size_t i = 0; i < MOSAICO_NETWORK_PENDING_COUNT; ++i) {
@@ -847,20 +961,25 @@ static esp_err_t send_application_message(
         }
         *pending = (pending_message_t) {
             .active = true,
-            .last_tx_ms = network_now_ms(),
+            .submitting = true,
             .wire = wire,
         };
     }
     xSemaphoreGive(handle->lock);
-    const esp_err_t ret = route_wire_message(handle, &wire, 0);
-    if (ret != ESP_OK && destination_id != 0) {
+    esp_err_t ret = route_wire_message(handle, &wire, 0);
+    if (pending) {
         xSemaphoreTake(handle->lock, portMAX_DELAY);
-        for (size_t i = 0; i < MOSAICO_NETWORK_PENDING_COUNT; ++i) {
-            if (handle->pending[i].active &&
-                handle->pending[i].wire.message_id == wire.message_id) {
-                memset(&handle->pending[i], 0, sizeof(handle->pending[i]));
-                break;
+        /* The radio can still be busy with the preceding frame. A reliable
+         * unicast already owns a slot, so let its bounded retry handle that
+         * case. Do not race a retry against a slow first submission or touch a
+         * slot that an immediate ACK has already released and reused. */
+        if (pending->active && pending->wire.message_id == wire.message_id) {
+            if (ret == ESP_ERR_TIMEOUT && handle->config.app_retry_count > 0) {
+                ret = ESP_OK;
             }
+            pending->active = ret == ESP_OK;
+            pending->last_tx_ms = network_now_ms();
+            pending->submitting = false;
         }
         xSemaphoreGive(handle->lock);
     }

@@ -1,0 +1,19 @@
+version: "0.1.0"
+description: ESP-IDF magnetic wall runtime with synchronized dual-BMM150 + IMU sensing, NVS calibration, and ESP-NOW layout sync
+license: Apache-2.0
+
+targets:
+  - esp32s31
+
+dependencies:
+  idf: ">=6.2"
+  esp-mosaico-bsp:
+    override_path: ../esp-mosaico-bsp
+  mosaico_interaction:
+    override_path: ../mosaico_interaction
+  mosaico_network:
+    override_path: ../mosaico_network
+  mosaico_peer_link:
+    override_path: ../mosaico_peer_link
+  mosaico_wall_layout:
+    override_path: ../mosaico_wall_layout

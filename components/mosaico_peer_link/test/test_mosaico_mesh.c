@@ -20,6 +20,9 @@ typedef struct {
     uint16_t rotation;
 } test_pose_t;
 
+/* Unity runs these cases serially. Each builder reinitializes all nodes it uses. */
+static mosaico_mesh_t s_meshes[MOSAICO_MESH_MAX_NODES];
+
 static void distribute_link(
     mosaico_mesh_t *meshes,
     size_t mesh_count,
@@ -119,8 +122,7 @@ static void assert_pose_mesh(
     const test_pose_t *poses,
     size_t count)
 {
-    static mosaico_mesh_t meshes[MOSAICO_MESH_MAX_NODES];
-    memset(meshes, 0, sizeof(meshes));
+    mosaico_mesh_t *meshes = s_meshes;
     build_pose_mesh(meshes, poses, count);
     const uint32_t topology_id = mosaico_mesh_get_topology_id(&meshes[0]);
     TEST_ASSERT_NOT_EQUAL(0, topology_id);
@@ -217,8 +219,7 @@ static void distribute_detach(
 
 TEST_CASE("nine-node grid converges with stable coordinates", "[mosaico_mesh]")
 {
-    static mosaico_mesh_t meshes[GRID_NODE_COUNT];
-    memset(meshes, 0, sizeof(meshes));
+    mosaico_mesh_t *meshes = s_meshes;
     build_grid(meshes);
     const uint32_t topology_id = mosaico_mesh_get_topology_id(&meshes[0]);
     TEST_ASSERT_NOT_EQUAL(0, topology_id);
@@ -243,8 +244,7 @@ TEST_CASE("nine-node grid converges with stable coordinates", "[mosaico_mesh]")
 TEST_CASE("full-capacity grid converges routes and survives one seam loss",
           "[mosaico_mesh]")
 {
-    static mosaico_mesh_t meshes[FULL_GRID_NODE_COUNT];
-    memset(meshes, 0, sizeof(meshes));
+    mosaico_mesh_t *meshes = s_meshes;
     build_full_grid(meshes);
 
     const uint32_t topology_id = mosaico_mesh_get_topology_id(&meshes[0]);
@@ -323,8 +323,7 @@ TEST_CASE("full-capacity grid converges routes and survives one seam loss",
 
 TEST_CASE("nine-node grid provides a shortest routed path", "[mosaico_mesh]")
 {
-    static mosaico_mesh_t meshes[GRID_NODE_COUNT];
-    memset(meshes, 0, sizeof(meshes));
+    mosaico_mesh_t *meshes = s_meshes;
     build_grid(meshes);
     uint64_t path[MOSAICO_MESH_MAX_NODES] = {0};
     size_t length = 0;
@@ -346,7 +345,7 @@ TEST_CASE("nine-node grid provides a shortest routed path", "[mosaico_mesh]")
 TEST_CASE("three-node traversal follows physical endpoints", "[mosaico_mesh]")
 {
     enum { NODE_COUNT = 3 };
-    mosaico_mesh_t meshes[NODE_COUNT] = {0};
+    mosaico_mesh_t *meshes = s_meshes;
     const uint64_t ids[NODE_COUNT] = {30, 10, 20};
     for (size_t i = 0; i < NODE_COUNT; ++i) {
         TEST_ASSERT_EQUAL(ESP_OK, mosaico_mesh_init(&meshes[i], ids[i]));
@@ -369,8 +368,7 @@ TEST_CASE("three-node traversal follows physical endpoints", "[mosaico_mesh]")
 
 TEST_CASE("nine-node traversal forms a deterministic sweep", "[mosaico_mesh]")
 {
-    static mosaico_mesh_t meshes[GRID_NODE_COUNT];
-    memset(meshes, 0, sizeof(meshes));
+    mosaico_mesh_t *meshes = s_meshes;
     build_grid(meshes);
     const uint64_t expected[GRID_NODE_COUNT] = {1, 2, 3, 6, 5, 4, 7, 8, 9};
     for (size_t observer = 0; observer < GRID_NODE_COUNT; ++observer) {
@@ -415,7 +413,7 @@ TEST_CASE("nine-node arbitrary shapes preserve physical rotations", "[mosaico_me
 TEST_CASE("mesh reports overlapping device coordinates", "[mosaico_mesh]")
 {
     enum { NODE_COUNT = 5 };
-    mosaico_mesh_t meshes[NODE_COUNT] = {0};
+    mosaico_mesh_t *meshes = s_meshes;
     for (size_t i = 0; i < NODE_COUNT; ++i) {
         TEST_ASSERT_EQUAL(ESP_OK, mosaico_mesh_init(&meshes[i], i + 1));
     }
@@ -438,8 +436,8 @@ TEST_CASE("mesh reports overlapping device coordinates", "[mosaico_mesh]")
 
 TEST_CASE("mesh rejects one-sided and stale links", "[mosaico_mesh]")
 {
-    mosaico_mesh_t mesh = {0};
-    mosaico_mesh_t peer = {0};
+    static mosaico_mesh_t mesh;
+    static mosaico_mesh_t peer;
     mosaico_mesh_wire_link_t wire = {0};
     TEST_ASSERT_EQUAL(ESP_OK, mosaico_mesh_init(&mesh, 1));
     TEST_ASSERT_EQUAL(ESP_OK, mosaico_mesh_init(&peer, 2));
@@ -464,8 +462,8 @@ TEST_CASE("mesh rejects one-sided and stale links", "[mosaico_mesh]")
 
 TEST_CASE("same-edge mesh link produces reciprocal rotation", "[mosaico_mesh]")
 {
-    mosaico_mesh_t first = {0};
-    mosaico_mesh_t second = {0};
+    static mosaico_mesh_t first;
+    static mosaico_mesh_t second;
     mosaico_mesh_wire_link_t first_wire = {0};
     mosaico_mesh_wire_link_t second_wire = {0};
     bool changed = false;
@@ -492,18 +490,20 @@ TEST_CASE("same-edge mesh link produces reciprocal rotation", "[mosaico_mesh]")
 
 TEST_CASE("mesh rejects a cross-axis physical link", "[mosaico_mesh]")
 {
-    mosaico_mesh_t mesh = {0};
+    static mosaico_mesh_t mesh;
     mosaico_mesh_wire_link_t wire = {0};
     TEST_ASSERT_EQUAL(ESP_OK, mosaico_mesh_init(&mesh, 1));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, mosaico_mesh_attach(
         &mesh, MOSAICO_EDGE_TOP, 2, MOSAICO_EDGE_RIGHT, 100, &wire));
-    TEST_ASSERT_EQUAL_UINT32(0, mesh.connected_count);
+    TEST_ASSERT_EQUAL_UINT32(1, mesh.connected_count);
+    TEST_ASSERT_EQUAL_UINT32(1, mesh.node_count);
+    TEST_ASSERT_NULL(mosaico_mesh_get_node(&mesh, 2));
 }
 
 TEST_CASE("mesh rejects a noncanonical link record", "[mosaico_mesh]")
 {
-    mosaico_mesh_t mesh = {0};
-    mosaico_mesh_t peer = {0};
+    static mosaico_mesh_t mesh;
+    static mosaico_mesh_t peer;
     mosaico_mesh_wire_link_t wire = {0};
     TEST_ASSERT_EQUAL(ESP_OK, mosaico_mesh_init(&mesh, 1));
     TEST_ASSERT_EQUAL(ESP_OK, mosaico_mesh_init(&peer, 2));
@@ -516,9 +516,9 @@ TEST_CASE("mesh rejects a noncanonical link record", "[mosaico_mesh]")
 
 TEST_CASE("mesh accepts a restarted origin with a reset sequence", "[mosaico_mesh]")
 {
-    mosaico_mesh_t observer = {0};
-    mosaico_mesh_t peer = {0};
-    mosaico_mesh_t restarted_peer = {0};
+    static mosaico_mesh_t observer;
+    static mosaico_mesh_t peer;
+    static mosaico_mesh_t restarted_peer;
     mosaico_mesh_wire_link_t observer_wire = {0};
     mosaico_mesh_wire_link_t old_wire = {0};
     mosaico_mesh_wire_link_t restarted_wire = {0};
@@ -557,7 +557,7 @@ TEST_CASE("mesh accepts a restarted origin with a reset sequence", "[mosaico_mes
 
 TEST_CASE("mesh recycles stale unreachable node slots", "[mosaico_mesh]")
 {
-    mosaico_mesh_t mesh = {0};
+    static mosaico_mesh_t mesh;
     TEST_ESP_OK(mosaico_mesh_init_with_boot_id(&mesh, 1, 0x11));
     for (uint64_t id = 2; id <= MOSAICO_MESH_MAX_NODES; ++id) {
         const mosaico_mesh_wire_link_t wire = {
@@ -587,4 +587,56 @@ TEST_CASE("mesh recycles stale unreachable node slots", "[mosaico_mesh]")
         .neighbor_id = 1,
     };
     TEST_ESP_OK(mosaico_mesh_receive(&mesh, &new_wire, 6001, NULL, NULL));
+}
+
+TEST_CASE("mesh exports active links and refreshes recent detach", "[mosaico_mesh]")
+{
+    static mosaico_mesh_t a, b;
+    mosaico_mesh_wire_link_t wa = {0}, wb = {0}, exported[8] = {0};
+    TEST_ESP_OK(mosaico_mesh_init_with_boot_id(&a, 1, 0x10));
+    TEST_ESP_OK(mosaico_mesh_init_with_boot_id(&b, 2, 0x20));
+    TEST_ESP_OK(mosaico_mesh_attach(&a, MOSAICO_EDGE_RIGHT, 2, MOSAICO_EDGE_LEFT, 100, &wa));
+    TEST_ESP_OK(mosaico_mesh_attach(&b, MOSAICO_EDGE_LEFT, 1, MOSAICO_EDGE_RIGHT, 100, &wb));
+    TEST_ESP_OK(mosaico_mesh_receive(&a, &wb, 100, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT32(2, mosaico_mesh_export_active(&a, exported, 8));
+
+    mosaico_mesh_wire_link_t det = {0}, ref = {0};
+    TEST_ESP_OK(mosaico_mesh_detach(&a, MOSAICO_EDGE_RIGHT, 2, 200, &det));
+    TEST_ASSERT_EQUAL(0, det.flags & MOSAICO_MESH_LINK_ACTIVE);
+    TEST_ESP_OK(mosaico_mesh_refresh(&a, MOSAICO_EDGE_RIGHT, 300, &ref));
+    TEST_ASSERT_EQUAL(0, ref.flags & MOSAICO_MESH_LINK_ACTIVE);
+    TEST_ASSERT_GREATER_THAN_UINT32(det.sequence, ref.sequence);
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, mosaico_mesh_refresh(&a, MOSAICO_EDGE_RIGHT, 200 + MOSAICO_MESH_RECORD_STALE_MS, &ref));
+}
+
+TEST_CASE("mesh rejected updates preserve capacity and sequence wrap skips zero", "[mosaico_mesh]")
+{
+    static mosaico_mesh_t mesh;
+    mosaico_mesh_wire_link_t wire;
+    TEST_ESP_OK(mosaico_mesh_init(&mesh, 1));
+    mesh.local_sequence = UINT32_MAX;
+    TEST_ESP_OK(mosaico_mesh_attach(&mesh, MOSAICO_EDGE_LEFT, 2, MOSAICO_EDGE_RIGHT, 100, &wire));
+    TEST_ASSERT_EQUAL_UINT32(1, wire.sequence);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, mosaico_mesh_attach(
+        &mesh, MOSAICO_EDGE_LEFT, 3, MOSAICO_EDGE_RIGHT, 101, &wire));
+    TEST_ASSERT_EQUAL_UINT32(2, mesh.node_count);
+
+    wire.origin_id = 2;
+    wire.neighbor_id = 1;
+    TEST_ESP_OK(mosaico_mesh_receive(&mesh, &wire, 102, NULL, NULL));
+    wire.neighbor_id = 99;
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, mosaico_mesh_receive(&mesh, &wire, 103, NULL, NULL));
+    TEST_ASSERT_NULL(mosaico_mesh_get_node(&mesh, 99));
+    wire.neighbor_id = 1;
+    for (uint64_t i = 3; i < MOSAICO_MESH_MAX_NODES; ++i) {
+        wire.origin_id = i;
+        TEST_ESP_OK(mosaico_mesh_receive(&mesh, &wire, 104, NULL, NULL));
+    }
+    wire.origin_id = 98;
+    wire.neighbor_id = 99;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, mosaico_mesh_receive(&mesh, &wire, 105, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT32(MOSAICO_MESH_MAX_NODES - 1, mesh.node_count);
+    TEST_ASSERT_NULL(mosaico_mesh_get_node(&mesh, 98));
+    wire.neighbor_id = 1;
+    TEST_ESP_OK(mosaico_mesh_receive(&mesh, &wire, 106, NULL, NULL));
 }

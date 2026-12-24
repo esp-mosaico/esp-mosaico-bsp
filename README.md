@@ -93,7 +93,7 @@ File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overr
 ```text
 .
 ├── components/           BSP and shared reusable components
-└── examples/              Standalone ESP-IDF applications
+└── examples/             Standalone ESP-IDF applications
 ```
 
 ## Components
@@ -105,8 +105,18 @@ File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overr
 | [`esp-mosaico-bsp`](components/esp-mosaico-bsp) | Board-level display, touch, audio, sensors, storage, power, input, and expansion-slot APIs |
 | [`mosaico_module_mgr`](components/mosaico_module_mgr) | Expansion-module discovery, descriptor validation, and exclusive slot lifecycle management |
 | [`mosaico_interaction`](components/mosaico_interaction) | Hardware-independent magnetic classification, topology, and game primitives |
-| [`mosaico_peer_link`](components/mosaico_peer_link) | ESP-NOW transport, contact-session negotiation, and topology propagation |
-| [`mosaico_network`](components/mosaico_network) | High-level multi-device topology, routing, and application messaging service |
+| [`mosaico_peer_link`](components/mosaico_peer_link) | ESP-NOW peer transport, contact-session negotiation (including application-decided pairing), and topology propagation |
+| [`mosaico_network`](components/mosaico_network) | High-level multi-device topology and application messaging service |
+
+### Magnetic wall components
+
+Up to 12 ESP-Mosaico screens placed edge to edge infer their physical layout from dual-BMM150 magnetic readings, peer RSSI, continuous IMU yaw, and cross-screen swipe gestures, then synchronize topology over ESP-NOW.
+
+| Component | Description |
+| --- | --- |
+| [`mosaico_wall_layout`](components/mosaico_wall_layout) | Portable C magnetic wall layout solver (exact branch-and-bound search, RSSI, IMU yaw, swipe disambiguation, zero-point disturbance tracking) |
+| [`mosaico_wall_link`](components/mosaico_wall_link) | ESP-IDF wall runtime: synchronized dual-BMM150 + BMI270 sampling, leader election, NVS zero calibration, and seam memory |
+| [`mosaico_wall_touch`](components/mosaico_wall_touch) | Portable C cross-screen edge-crossing swipe detector for layout disambiguation |
 
 ### Expansion modules
 
@@ -191,6 +201,7 @@ The EEPROM programmer writes only after **Start Write** is tapped. It includes p
 | [`espnow_chat`](examples/espnow_chat) | Minimal multi-board chat over ESP-NOW | Two or more Mosaico boards |
 | [`magnetic_interaction_demo`](examples/magnetic_interaction_demo) | Magnetic contact, topology reconstruction, routing, and multi-screen energy relay | Two or more Mosaico boards |
 | [`dual_screen_pong`](examples/dual_screen_pong) | Synchronized two-screen Pong over ESP-NOW | Two boards and two Joystick modules |
+| [`magnetic_wall`](examples/magnetic_wall) | Screens put together in any arrangement find their neighbours from the edge magnets; edge glow, swipe prompt, zero point | Two or more Mosaico boards |
 
 ## Hardware Notes
 

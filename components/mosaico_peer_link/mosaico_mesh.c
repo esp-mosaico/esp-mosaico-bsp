@@ -57,6 +57,14 @@ static mosaico_mesh_node_t *get_or_add_node(
     return node;
 }
 
+static uint32_t next_sequence(mosaico_mesh_t *mesh)
+{
+    if (++mesh->local_sequence == 0) {
+        ++mesh->local_sequence;
+    }
+    return mesh->local_sequence;
+}
+
 static bool sequence_is_newer(uint32_t incoming, uint32_t current)
 {
     return (int32_t)(incoming - current) > 0;
@@ -352,25 +360,25 @@ esp_err_t mosaico_mesh_attach(
     if (ret != ESP_OK) {
         return ret;
     }
-    if (!get_or_add_node(mesh, peer_id)) {
-        return ESP_ERR_NO_MEM;
-    }
     mosaico_mesh_node_t *local = find_node(mesh, mesh->local_id);
     mosaico_mesh_link_t *link = &local->links[index];
     if (link->known && link->active && link->neighbor_id != peer_id) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!get_or_add_node(mesh, peer_id)) {
+        return ESP_ERR_NO_MEM;
+    }
     if (link->known && link->active && link->neighbor_id == peer_id &&
         link->peer_edge == peer_edge &&
         link->relative_rotation == relative_rotation) {
-        link->sequence = ++mesh->local_sequence;
+        link->sequence = next_sequence(mesh);
         link->updated_ms = now_ms;
         fill_wire(mesh, local_edge, link, wire);
         return ESP_OK;
     }
     *link = (mosaico_mesh_link_t) {
         .neighbor_id = peer_id,
-        .sequence = ++mesh->local_sequence,
+        .sequence = next_sequence(mesh),
         .updated_ms = now_ms,
         .relative_rotation = relative_rotation,
         .peer_edge = peer_edge,
@@ -400,7 +408,7 @@ esp_err_t mosaico_mesh_detach(
         return ESP_ERR_NOT_FOUND;
     }
     link->active = false;
-    link->sequence = ++mesh->local_sequence;
+    link->sequence = next_sequence(mesh);
     link->updated_ms = now_ms;
     fill_wire(mesh, local_edge, link, wire);
     mesh->topology_version++;
@@ -420,13 +428,57 @@ esp_err_t mosaico_mesh_refresh(
     }
     mosaico_mesh_link_t *link =
         &find_node(mesh, mesh->local_id)->links[index];
-    if (!link->known || !link->active) {
+    if (!link->known) {
         return ESP_ERR_NOT_FOUND;
     }
-    link->sequence = ++mesh->local_sequence;
+    if (!link->active) {
+        if ((uint32_t)(now_ms - link->updated_ms) >= MOSAICO_MESH_RECORD_STALE_MS) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        link->sequence = next_sequence(mesh);
+        fill_wire(mesh, local_edge, link, wire);
+        return ESP_OK;
+    }
+    link->sequence = next_sequence(mesh);
     link->updated_ms = now_ms;
     fill_wire(mesh, local_edge, link, wire);
     return ESP_OK;
+}
+
+size_t mosaico_mesh_export_active(
+    const mosaico_mesh_t *mesh,
+    mosaico_mesh_wire_link_t *out,
+    size_t capacity)
+{
+    if (!mesh || !out || capacity == 0) {
+        return 0;
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < mesh->node_count && count < capacity; ++i) {
+        const mosaico_mesh_node_t *node = &mesh->nodes[i];
+        if (node->boot_id == 0) {
+            continue;
+        }
+        for (size_t e = 0; e < MOSAICO_MESH_EDGE_COUNT && count < capacity; ++e) {
+            const mosaico_mesh_link_t *link = &node->links[e];
+            if (!link->known || !link->active || link->neighbor_id == 0 || link->sequence == 0) {
+                continue;
+            }
+            out[count++] = (mosaico_mesh_wire_link_t) {
+                .version = MOSAICO_MESH_WIRE_VERSION,
+                .flags = MOSAICO_MESH_LINK_ACTIVE,
+                .ttl = MOSAICO_MESH_DEFAULT_RECORD_TTL,
+                .local_edge = (uint8_t)(e + MOSAICO_EDGE_TOP),
+                .peer_edge = (uint8_t)link->peer_edge,
+                .relative_rotation = link->relative_rotation,
+                .sequence = link->sequence,
+                .boot_id = node->boot_id,
+                .origin_id = node->device_id,
+                .neighbor_id = link->neighbor_id,
+            };
+        }
+    }
+    return count;
 }
 
 esp_err_t mosaico_mesh_receive(
@@ -457,28 +509,30 @@ esp_err_t mosaico_mesh_receive(
     if (wire->origin_id == mesh->local_id) {
         return ESP_ERR_NOT_FOUND;
     }
-    mosaico_mesh_node_t *origin = get_or_add_node(mesh, wire->origin_id);
-    if (!origin || !get_or_add_node(mesh, wire->neighbor_id)) {
-        return ESP_ERR_NO_MEM;
-    }
-    bool origin_restarted = false;
-    if (origin->boot_id == 0) {
-        origin->boot_id = wire->boot_id;
-    } else if (origin->boot_id != wire->boot_id) {
-        if (origin->previous_boot_id == wire->boot_id) {
-            return ESP_ERR_NOT_FOUND;
-        }
-        origin->previous_boot_id = origin->boot_id;
-        origin->boot_id = wire->boot_id;
-        memset(origin->links, 0, sizeof(origin->links));
-        origin_restarted = true;
-    }
-    mosaico_mesh_link_t *link =
-        &origin->links[edge_index((mosaico_edge_t)wire->local_edge)];
-    if (!origin_restarted && link->known &&
-        !sequence_is_newer(wire->sequence, link->sequence)) {
+    const int index = edge_index((mosaico_edge_t)wire->local_edge);
+    mosaico_mesh_node_t *origin = find_node(mesh, wire->origin_id);
+    const bool origin_restarted = origin && origin->boot_id && origin->boot_id != wire->boot_id;
+    if (origin && (origin->previous_boot_id == wire->boot_id ||
+                   (!origin_restarted && origin->links[index].known &&
+                    !sequence_is_newer(wire->sequence, origin->links[index].sequence)))) {
         return ESP_ERR_NOT_FOUND;
     }
+
+    /* Reject stale or oversized updates before changing either endpoint. */
+    const size_t needed = (origin ? 0U : 1U) + (find_node(mesh, wire->neighbor_id) ? 0U : 1U);
+    if (mesh->node_count + needed > MOSAICO_MESH_MAX_NODES) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (!origin) {
+        origin = get_or_add_node(mesh, wire->origin_id);
+    }
+    (void)get_or_add_node(mesh, wire->neighbor_id);
+    if (origin_restarted) {
+        origin->previous_boot_id = origin->boot_id;
+        memset(origin->links, 0, sizeof(origin->links));
+    }
+    origin->boot_id = wire->boot_id;
+    mosaico_mesh_link_t *link = &origin->links[index];
     const bool content_changed = origin_restarted || !link->known ||
         link->neighbor_id != wire->neighbor_id ||
         link->relative_rotation != wire->relative_rotation ||

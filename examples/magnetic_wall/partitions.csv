@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,   Size,    Flags
+# Keep Vibe Mode's system metadata and app NVS at their product offsets.
+phy_init, data, phy,     0xb000,   0x1000,
+sysmeta,  data, nvs,     0xc000,   0x14000,
+nvs,      data, nvs,     0x200000, 0x10000,
+factory,  app,  factory, 0x210000, 4M,

@@ -89,7 +89,7 @@ static void sender_task(void *arg)
             memcpy(fragment.data, record.data + offset, fragment.data_len);
             const esp_err_t ret = mosaico_peer_link_send_broadcast(
                 MOSAICO_PEER_MSG_DIAGNOSTIC, 0, MOSAICO_EDGE_NONE,
-                MOSAICO_EDGE_NONE, 0, &fragment, sizeof(fragment));
+                MOSAICO_EDGE_NONE, 0, &fragment, DIAG_FRAGMENT_HEADER_SIZE + fragment.data_len);
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "broadcast diagnostic failed: id=%u part=%u/%u error=%s",
                          record_id, index + 1U, count, esp_err_to_name(ret));
@@ -110,7 +110,8 @@ static diagnostic_reassembly_t *find_reassembly(
     const uint32_t current_ms = now_ms();
     for (size_t i = 0; i < DIAG_REASSEMBLY_SLOTS; ++i) {
         diagnostic_reassembly_t *slot = &s_reassembly[i];
-        if (slot->source_id == source_id && slot->record_id == record_id) {
+        if (slot->source_id == source_id && slot->record_id == record_id &&
+            current_ms - slot->updated_ms <= DIAG_REASSEMBLY_STALE_MS) {
             return slot->fragment_count == fragment_count ? slot : NULL;
         }
         if (!slot->source_id || current_ms - slot->updated_ms > DIAG_REASSEMBLY_STALE_MS) {
@@ -174,15 +175,17 @@ void diagnostic_stream_receive(
     const void *payload,
     size_t payload_len)
 {
-    if (!payload || payload_len != sizeof(diagnostic_fragment_t) || !source_id) {
+    if (!payload || payload_len < DIAG_FRAGMENT_HEADER_SIZE ||
+        payload_len > sizeof(diagnostic_fragment_t) || !source_id) {
         return;
     }
     diagnostic_fragment_t fragment;
-    memcpy(&fragment, payload, sizeof(fragment));
+    memcpy(&fragment, payload, payload_len);
     if (fragment.version != 1 || fragment.fragment_count == 0 ||
         fragment.fragment_count > DIAG_MAX_FRAGMENTS ||
         fragment.fragment_index >= fragment.fragment_count ||
-        fragment.data_len == 0 || fragment.data_len > DIAG_FRAGMENT_DATA_SIZE) {
+        fragment.data_len == 0 || payload_len != DIAG_FRAGMENT_HEADER_SIZE + fragment.data_len ||
+        (fragment.fragment_index + 1U < fragment.fragment_count && fragment.data_len != DIAG_FRAGMENT_DATA_SIZE)) {
         return;
     }
     const size_t offset = fragment.fragment_index * DIAG_FRAGMENT_DATA_SIZE;
