@@ -8,7 +8,8 @@
 #include <math.h>
 #include <stdlib.h>
 
-enum { CX = 240, CY = 240, TRACK_R = 211, TICK_HALF = 14, FEEDBACK_R = 167 };
+enum { CX = 240, CY = 240, OUTER_R = 224, INNER_R = 172, TRACK_R = 186, FEEDBACK_R = 161 };
+enum { GRAB_MIN_R = 128, GRAB_MAX_R = 234, DRAG_MIN_R = 120, DRAG_MAX_R = 245 };
 // The corner controls lie outside the dial hit area.
 enum { POWER_R = 93, HOME_X = 50, STOP_X = 430, CONTROL_Y = 430, CONTROL_R = 33 };
 static inline bool in_control(int x, int y, int center_x)
@@ -36,7 +37,7 @@ static inline int radius2(int x, int y)
 static inline bool dial_grab(dial_t *d, int x, int y, int target)
 {
     int r = radius2(x, y);
-    if (r < 160 * 160 || r > 234 * 234) {
+    if (r < GRAB_MIN_R * GRAB_MIN_R || r > GRAB_MAX_R * GRAB_MAX_R) {
         return false;
     }
     *d = (dial_t){ .previous = polar(x, y), .start = target, .value = (float)target };
@@ -48,7 +49,7 @@ static inline bool dial_grab(dial_t *d, int x, int y, int target)
 static inline bool dial_drag(dial_t *d, int x, int y, int lo, int hi, int *out)
 {
     int r = radius2(x, y);
-    if (r < 120 * 120 || r > 245 * 245) {
+    if (r < DRAG_MIN_R * DRAG_MIN_R || r > DRAG_MAX_R * DRAG_MAX_R) {
         return false;
     }
     const float next = polar(x, y);

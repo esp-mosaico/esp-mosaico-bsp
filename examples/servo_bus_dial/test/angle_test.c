@@ -116,6 +116,12 @@ int main(void)
     dial_t dial;
     int angle = -999;
     assert(!dial_grab(&dial, CX, CY, 0));
+    assert(!dial_grab(&dial, CX, CY - 127, 0));
+    assert(dial_grab(&dial, CX, CY - 128, 0));
+    assert(dial_drag(&dial, CX + 60, CY - 104, -720, 720, &angle) && angle == 30);
+    assert(!dial_drag(&dial, CX, CY - 119, -720, 720, &angle));
+    assert(dial_grab(&dial, CX + 234, CY, 0));
+    assert(!dial_grab(&dial, CX + 235, CY, 0));
     for (int y = 0; y < 480; y++) {
         for (int x = 0; x < 480; x++) {
             if (in_control(x, y, HOME_X) || in_control(x, y, STOP_X)) {

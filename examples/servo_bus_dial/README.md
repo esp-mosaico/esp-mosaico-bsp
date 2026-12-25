@@ -7,6 +7,8 @@ from the encoder relative to the position at activation.
 <img src="docs/idle.png" alt="Hold the center to enable" width="300"> <img src="docs/moving.png" alt="Tracking 90 degrees while dragging, simulated encoder at 30 degrees" width="300">
 
 These previews use the example's LVGL code and simulated input and feedback.
+The dial has a 448 px outer diameter and a 52 px rim. You can start a drag
+128–234 px from the center, including just inside the visible rim.
 
 ## Hardware
 

@@ -165,7 +165,7 @@ static void refresh(lv_timer_t *timer)
     if (ui.last_goal != goal) {
         snprintf(text, sizeof(text), "%d°", goal);
         set_text(ui.goal, text);
-        set_tick(&ui.selected, goal, 222, 28);
+        set_tick(&ui.selected, goal, TRACK_R + 10, 20);
         ui.last_goal = goal;
     }
     if (ui.last_position != position) {
@@ -175,7 +175,7 @@ static void refresh(lv_timer_t *timer)
             int t = angle_tenths(position - c->zero);
             snprintf(text, sizeof(text), "%s%d.%d°", t < 0 ? "-" : "", abs(t) / 10, abs(t) % 10);
             set_text(ui.actual, text);
-            set_tick(&ui.measured, t / 10.0f, 180, 19);
+            set_tick(&ui.measured, t / 10.0f, FEEDBACK_R + 6, 12);
         }
         ui.last_position = position;
     }
@@ -194,12 +194,12 @@ void dial_ui_create(servo_control_t *control, void (*wake_worker)(void))
     lv_obj_add_flag(screen, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_bg_color(screen, lv_color_hex(0x03070D), 0);
     lv_obj_set_style_pad_all(screen, 0, 0);
-    circle(screen, CX, CY, 224, DARK);
-    circle(screen, CX, CY, 186, 0x070F19);
+    circle(screen, CX, CY, OUTER_R, DARK);
+    circle(screen, CX, CY, INNER_R, 0x070F19);
     for (int i = 0; i < TICKS; ++i) {
         const bool major = (i % 5 == 0);
         make_tick(&ui.ticks[i], major ? MUTED : 0x465D76, major ? 4 : 2);
-        set_tick(&ui.ticks[i], i * 6, 217, major ? 19 : 9);
+        set_tick(&ui.ticks[i], i * 6, OUTER_R - 7, major ? 15 : 8);
     }
     make_tick(&ui.selected, WHITE, 7);
     make_tick(&ui.measured, CYAN, 7);
