@@ -244,6 +244,12 @@ const char *angle_follow(motor_link_t *bus, servo_control_t *c, const angle_io_t
             }
         } else if (!reported && error <= 12 && now - last_step >= 120U &&
                    (word_at(state, HD1910_SPEED) & 32767) <= 10) {
+            // A lost fine adjustment can fit inside the encoder tolerance. The
+            // same feedback frame contains the accepted goal, even without a write ACK.
+            if (encoder_at(state, HD1910_GOAL) != command) {
+                label = "WRITE FAIL";
+                break;
+            }
             // Start the hold timeout at arrival, even after a long traverse.
             changed = now;
             atomic_store(&c->reached, desired);

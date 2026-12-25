@@ -104,7 +104,6 @@ File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overr
 | --- | --- |
 | [`esp-mosaico-bsp`](components/esp-mosaico-bsp) | Board-level display, touch, audio, sensors, storage, power, input, and expansion-slot APIs |
 | [`mosaico_module_mgr`](components/mosaico_module_mgr) | Expansion-module discovery, descriptor validation, and exclusive slot lifecycle management |
-| [`mosaico_servo_bus`](components/mosaico_servo_bus) | Single-wire half-duplex UART, FF FF packets, encoder decoding and HD-1910-C001 support |
 | [`mosaico_interaction`](components/mosaico_interaction) | Hardware-independent magnetic classification, topology, and game primitives |
 | [`mosaico_peer_link`](components/mosaico_peer_link) | ESP-NOW peer transport, contact-session negotiation (including application-decided pairing), and topology propagation |
 | [`mosaico_network`](components/mosaico_network) | High-level multi-device topology and application messaging service |
@@ -136,7 +135,7 @@ Up to 12 ESP-Mosaico screens placed edge to edge infer their physical layout fro
 | [`mosaico_module_lighting_ctrl_2`](components/mosaico_module_lighting_ctrl_2) | Module Lighting Control (`board_id = 2`): dual-HTR3229 16 x 16 PWM LED matrix, external strip, and 3-channel MOSFET PWM | Left or right, one module on the shared bus |
 | [`mosaico_module_side_power`](components/mosaico_module_side_power) | Side Power battery rail (`BAT+`) ADC telemetry and Li-ion / 2x AA state-of-charge estimation | Left or right |
 | [`mosaico_module_touch_exp`](components/mosaico_module_touch_exp) | 8 conductive standoff sensors, shared-line 4 x 4 touch matrix, 4-point human-body conduction bridge, and 8 WS2812B LEDs | Left only |
-| [`mosaico_module_motion_ctrl`](components/mosaico_module_motion_ctrl) | Dual DRV8833 DC motor H-bridges (MCPWM) and four 50 Hz servo channels (LEDC) | Left or right |
+| [`mosaico_module_motion_ctrl`](components/mosaico_module_motion_ctrl) | Dual DRV8833 DC motor H-bridges and four independently selectable PWM or single-wire UART servo ports | Left or right |
 | [`mosaico_module_ir_env`](components/mosaico_module_ir_env) | AHT30 temperature/humidity, ALS-PT243 ambient light, 38 kHz NEC/raw IR learning & replay, and optical self-loopback test | Left or right, one module on the shared bus |
 | [`mosaico_module_drive_gen`](components/mosaico_module_drive_gen) | TMI8837 N20 motor drive / harvest hardware interlock, quadrature encoder, and 0.47 F supercap monitor | Left or right |
 | [`mosaico_module_dual_nfc`](components/mosaico_module_dual_nfc) | FSV9512 (PN512-compatible) 13.56 MHz ISO14443A Reader/Writer and Type 2 Tag Card Emulation | Left or right, one module on the shared bus |

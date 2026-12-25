@@ -41,7 +41,7 @@ with its actual port. Flashing replaces the installed application and partition 
 2. Drag around the rim. Motion starts **while your finger is down**. Reverse
    direction or grab again while the motor is catching up. Releasing the rim
    or sliding into the center ends tracking at the last valid angle. A tap
-   alone sends no target. The motor can continue toward that angle after release.
+   on the rim sends no target. The motor can continue toward that angle after release.
 3. Tap **STEP** to cycle through 0.1°, 0.5°, 1° and 5°. Tap **−** or **+**
    to adjust the current target by one step. Dragging also uses this step
    relative to the target at touch-down. Changing the preset alone sends no
@@ -58,6 +58,11 @@ is a positive number of tenths of a degree. The first entry is the default.
 Use the buttons for fine adjustments. Dragging one pixel can cross several
 steps. The control task rounds the target to the nearest encoder count
 relative to the origin. Physical accuracy depends on the servo and load.
+
+A small step can fall within the servo's deadband. Before showing HOLDING,
+the controller checks the goal register in the same reply as the encoder.
+If the goal differs from the command, it reports WRITE FAIL and requests
+torque release. The blue reading always shows measured position.
 
 The example supports up to ±720°. Opposite endpoints can be 1440° apart.
 For the factory 0–4095 range, it verifies the write lock, temporarily selects
@@ -76,14 +81,17 @@ Custom single-turn bounds still apply.
 
 ## Code path
 
-- [main.c](main/main.c) claims one slot through Motion Control, disables servo
-  PWM at open, resolves index 0 and runs UART1 on that GPIO. The GPIO index
-  and the bus ID are independent. The UART closes before the slot is released.
+- [main.c](main/main.c) registers SERVO1 as a 1 Mbaud half-duplex UART
+  through [Motion Control](../../components/mosaico_module_motion_ctrl).
+  SERVO2–4 are disabled in this example. The zero-based header index,
+  UART controller number and servo ID are independent. The board owns the
+  UART until close. The example borrows the bus and handles torque release.
 - [gesture.h](main/gesture.h) and [dial_ui.c](main/dial_ui.c) handle LVGL input,
   live target updates and release. The display task never waits for serial I/O.
 - [session.c](main/session.c) checks the servo, steps toward targets, watches
-  encoder progress and verifies cleanup. [mosaico_servo_bus](../../components/mosaico_servo_bus)
-  implements the transport and packet codec.
+  encoder progress and verifies cleanup. The Motion Control
+  [serial driver](../../components/mosaico_module_motion_ctrl/servo_bus)
+  implements the transport, packet codec and HD-1910 register adapter.
 
 ## Host tests
 

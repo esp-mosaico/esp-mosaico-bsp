@@ -1,7 +1,0 @@
-version: "0.1.0"
-description: Single-wire half-duplex UART, FF FF packet codec and HD-1910-C001 servo adapter
-license: Apache-2.0
-targets:
-  - esp32s31
-dependencies:
-  idf: ">=6.2"

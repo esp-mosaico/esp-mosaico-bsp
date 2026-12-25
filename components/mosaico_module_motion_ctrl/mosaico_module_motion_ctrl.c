@@ -4,6 +4,7 @@
  */
 
 #include "mosaico_module_motion_ctrl.h"
+#include "servo_bus/servo_wire.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "soc/soc_caps.h"
 
 static const char *TAG = "mosaico_motion_ctrl";
 
@@ -48,6 +50,15 @@ typedef struct {
     mcpwm_gen_handle_t gen[2];
 } motor_bridge_t;
 
+typedef struct {
+    servo_wire_t wire;
+    servo_ff_t bus;
+} serial_servo_t;
+
+// UART controllers are shared between the left and right expansion slots.
+static portMUX_TYPE s_uart_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_claimed_uarts;
+
 struct mosaico_motion_ctrl_t {
     mosaico_motion_ctrl_config_t config;
     mosaico_module_mgr_slot_t slot;
@@ -59,10 +70,120 @@ struct mosaico_motion_ctrl_t {
     motor_bridge_t motors[MOSAICO_MOTION_CTRL_MOTOR_COUNT];
     gpio_num_t servo_io[MOSAICO_MOTION_CTRL_SERVO_COUNT];
     bool servo_configured[MOSAICO_MOTION_CTRL_SERVO_COUNT];
+    serial_servo_t *serial[MOSAICO_MOTION_CTRL_SERVO_COUNT];
+    uint32_t uart_mask;
     uint32_t ledc_channel_mask;
     bool ledc_timer_configured;
     SemaphoreHandle_t lock;
 };
+
+// Resolve the legacy PWM mask once, on a private copy, before claiming any pins.
+static esp_err_t resolve_servo_ports(mosaico_motion_ctrl_config_t *config, uint32_t *uart_mask)
+{
+    uint8_t pwm = 0;
+    uint32_t uarts = 0;
+    for (size_t i = 0; i < MOSAICO_MOTION_CTRL_SERVO_COUNT; ++i) {
+        mosaico_motion_servo_port_config_t *port = &config->servo_ports[i];
+        if (port->mode == MOSAICO_MOTION_SERVO_DEFAULT) {
+            port->mode = (config->servo_enable_mask & (1U << i)) ? MOSAICO_MOTION_SERVO_PWM
+                                                                : MOSAICO_MOTION_SERVO_DISABLED;
+        }
+        switch (port->mode) {
+        case MOSAICO_MOTION_SERVO_DISABLED:
+            break;
+        case MOSAICO_MOTION_SERVO_PWM:
+            pwm |= 1U << i;
+            break;
+        case MOSAICO_MOTION_SERVO_UART:
+            ESP_RETURN_ON_FALSE((unsigned)port->uart < SOC_UART_HP_NUM && port->baud_rate > 0 &&
+                                    port->baud_rate <= UART_BITRATE_MAX,
+                                ESP_ERR_INVALID_ARG, TAG, "invalid SERVO%u UART settings", (unsigned)i + 1U);
+            ESP_RETURN_ON_FALSE(!(uarts & (1U << port->uart)), ESP_ERR_INVALID_ARG, TAG,
+                                "UART%d assigned to multiple headers", port->uart);
+#if CONFIG_ESP_CONSOLE_UART
+            ESP_RETURN_ON_FALSE(port->uart != CONFIG_ESP_CONSOLE_UART_NUM, ESP_ERR_INVALID_STATE, TAG,
+                                "UART%d is the console", port->uart);
+#endif
+            uarts |= 1U << port->uart;
+            break;
+        default:
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    config->servo_enable_mask = pwm;
+    *uart_mask = uarts;
+    return ESP_OK;
+}
+
+static esp_err_t configure_serial_servos(mosaico_motion_ctrl_handle_t handle, uint32_t uart_mask)
+{
+    if (!uart_mask) {
+        return ESP_OK;
+    }
+    portENTER_CRITICAL(&s_uart_lock);
+    const bool busy = (s_claimed_uarts & uart_mask) != 0;
+    if (!busy) {
+        s_claimed_uarts |= uart_mask;
+        handle->uart_mask = uart_mask;
+    }
+    portEXIT_CRITICAL(&s_uart_lock);
+    ESP_RETURN_ON_FALSE(!busy, ESP_ERR_INVALID_STATE, TAG, "servo UART already reserved");
+
+    for (size_t i = 0; i < MOSAICO_MOTION_CTRL_SERVO_COUNT; ++i) {
+        const mosaico_motion_servo_port_config_t *port = &handle->config.servo_ports[i];
+        if (port->mode != MOSAICO_MOTION_SERVO_UART) {
+            continue;
+        }
+        serial_servo_t *serial = heap_caps_calloc(1, sizeof(*serial), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        ESP_RETURN_ON_FALSE(serial, ESP_ERR_NO_MEM, TAG, "allocate servo UART failed");
+        const servo_wire_config_t cfg = {
+            .uart = port->uart, .pin = handle->servo_io[i], .baud = port->baud_rate,
+        };
+        esp_err_t err = servo_wire_init(&serial->wire, &cfg);
+        if (err != ESP_OK) {
+            heap_caps_free(serial);
+            return err;
+        }
+        // From here release_resources also owns partially initialized ports.
+        handle->serial[i] = serial;
+        int idle, pull;
+        ESP_RETURN_ON_ERROR(servo_wire_sample(&serial->wire, &idle, &pull), TAG, "sample UART line failed");
+        ESP_RETURN_ON_FALSE(pull, ESP_ERR_INVALID_STATE, TAG, "SERVO%u held low", (unsigned)i + 1U);
+        ESP_RETURN_ON_ERROR(servo_wire_open(&serial->wire, port->drive_tx), TAG, "open servo UART failed");
+        serial->bus.exchange = servo_wire_exchange;
+        serial->bus.context = &serial->wire;
+        serial->bus.echo = true;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t release_serial_servos(mosaico_motion_ctrl_handle_t handle)
+{
+    if (!handle->uart_mask) {
+        return ESP_OK;
+    }
+    esp_err_t result = ESP_OK;
+    for (size_t i = 0; i < MOSAICO_MOTION_CTRL_SERVO_COUNT; ++i) {
+        serial_servo_t *serial = handle->serial[i];
+        if (!serial) {
+            continue;
+        }
+        esp_err_t err = servo_wire_close(&serial->wire);
+        if (err != ESP_OK) {
+            result = err;
+            continue;
+        }
+        heap_caps_free(serial);
+        handle->serial[i] = NULL;
+    }
+    if (result == ESP_OK) {
+        portENTER_CRITICAL(&s_uart_lock);
+        s_claimed_uarts &= ~handle->uart_mask;
+        handle->uart_mask = 0;
+        portEXIT_CRITICAL(&s_uart_lock);
+    }
+    return result;
+}
 
 static esp_err_t set_bridge_ticks_locked(mosaico_motion_ctrl_handle_t handle,
                                          mosaico_motion_motor_t motor,
@@ -258,6 +379,7 @@ static esp_err_t release_resources(mosaico_motion_ctrl_handle_t handle)
         handle->ledc_channel_mask = 0;
     }
 
+    ESP_RETURN_ON_ERROR(release_serial_servos(handle), TAG, "detach servo UART failed");
     if (handle->subboard_claimed) {
         esp_err_t ret = mosaico_module_mgr_release(&handle->lease);
         if (ret != ESP_OK) {
@@ -284,6 +406,8 @@ esp_err_t mosaico_motion_ctrl_open(const mosaico_motion_ctrl_config_t *config,
 
     mosaico_motion_ctrl_config_t active =
         config ? *config : (mosaico_motion_ctrl_config_t)MOSAICO_MOTION_CTRL_DEFAULT_CONFIG();
+    uint32_t uart_mask = 0;
+    ESP_RETURN_ON_ERROR(resolve_servo_ports(&active, &uart_mask), TAG, "invalid servo port configuration");
     ESP_RETURN_ON_FALSE(
         (active.slot == MOSAICO_MODULE_MGR_SLOT_AUTO ||
          (active.slot >= MOSAICO_MODULE_MGR_SLOT_LEFT && active.slot < MOSAICO_MODULE_MGR_SLOT_COUNT)) &&
@@ -332,6 +456,10 @@ esp_err_t mosaico_motion_ctrl_open(const mosaico_motion_ctrl_config_t *config,
         handle->servo_io[i] = bsp_subboard_map_gpio(bsp_slot, s_left_servo_pins[i]);
     }
 
+    ret = configure_serial_servos(handle, uart_mask);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
     ret = configure_motors(handle);
     if (ret != ESP_OK) {
         goto fail;
@@ -341,11 +469,11 @@ esp_err_t mosaico_motion_ctrl_open(const mosaico_motion_ctrl_config_t *config,
         goto fail;
     }
 
-    ESP_LOGI(TAG, "Motion Control ready: slot=%s MA=[%d,%d] MB=[%d,%d] servo_mask=0x%X",
+    ESP_LOGI(TAG, "Motion Control ready: slot=%s MA=[%d,%d] MB=[%d,%d] PWM mask=0x%X UARTs=0x%X",
              mosaico_module_mgr_slot_to_name(handle->slot),
              handle->motors[0].in_io[0], handle->motors[0].in_io[1],
              handle->motors[1].in_io[0], handle->motors[1].in_io[1],
-             (unsigned)(active.servo_enable_mask & MOSAICO_MOTION_CTRL_SERVO_ALL));
+             (unsigned)active.servo_enable_mask, (unsigned)uart_mask);
     *out_handle = handle;
     return ESP_OK;
 
@@ -452,13 +580,33 @@ esp_err_t mosaico_motion_ctrl_servo_set_angle(mosaico_motion_ctrl_handle_t handl
     return mosaico_motion_ctrl_servo_set_pulse_us(handle, servo_index, pulse_us);
 }
 
+esp_err_t mosaico_motion_ctrl_get_servo_mode(mosaico_motion_ctrl_handle_t handle,
+                                            uint8_t servo_index, mosaico_motion_servo_mode_t *out_mode)
+{
+    ESP_RETURN_ON_FALSE(handle && servo_index < MOSAICO_MOTION_CTRL_SERVO_COUNT && out_mode,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid servo mode query");
+    *out_mode = handle->config.servo_ports[servo_index].mode;
+    return ESP_OK;
+}
+
+esp_err_t mosaico_motion_ctrl_get_servo_bus(mosaico_motion_ctrl_handle_t handle,
+                                           uint8_t servo_index, servo_ff_t **out_bus)
+{
+    ESP_RETURN_ON_FALSE(handle && servo_index < MOSAICO_MOTION_CTRL_SERVO_COUNT && out_bus,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid servo bus query");
+    serial_servo_t *serial = handle->serial[servo_index];
+    ESP_RETURN_ON_FALSE(serial && serial->wire.ready, ESP_ERR_INVALID_STATE, TAG, "no UART on header");
+    *out_bus = &serial->bus;
+    return ESP_OK;
+}
+
 esp_err_t mosaico_motion_ctrl_get_servo_gpio(mosaico_motion_ctrl_handle_t handle,
                                             uint8_t servo_index, gpio_num_t *out_gpio)
 {
     ESP_RETURN_ON_FALSE(handle && out_gpio && servo_index < MOSAICO_MOTION_CTRL_SERVO_COUNT,
                         ESP_ERR_INVALID_ARG, TAG, "invalid servo GPIO query");
-    ESP_RETURN_ON_FALSE(!(handle->config.servo_enable_mask & (1U << servo_index)),
-                        ESP_ERR_INVALID_STATE, TAG, "servo header reserved for PWM");
+    ESP_RETURN_ON_FALSE(handle->config.servo_ports[servo_index].mode == MOSAICO_MOTION_SERVO_DISABLED,
+                        ESP_ERR_INVALID_STATE, TAG, "servo header reserved for PWM or UART");
     *out_gpio = handle->servo_io[servo_index];
     return ESP_OK;
 }

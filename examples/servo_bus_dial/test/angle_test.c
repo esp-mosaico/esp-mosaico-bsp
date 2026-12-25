@@ -8,7 +8,21 @@
 #include <stdio.h>
 #include <assert.h>
 
-enum condition { NORMAL, NO_TOUCH, STALL, LOST, HOT, STOP, TOO_FAR, BAD_RELEASE, ONE_STEP_LAG, REVERSE, LIVE };
+enum condition {
+    NORMAL,
+    NO_TOUCH,
+    STALL,
+    LOST,
+    HOT,
+    STOP,
+    TOO_FAR,
+    BAD_RELEASE,
+    ONE_STEP_LAG,
+    REVERSE,
+    LIVE,
+    DROP_GOAL,
+    DEADBAND
+};
 static struct {
     servo_control_t c;
     motor_state_t j;
@@ -41,8 +55,12 @@ static bool exchange(void *ctx, bool write, int addr, int value)
     }
     assert(addr == 42 && value >= 0 && value <= 4095);
     assert(abs(value - f.last) <= 16);
+    if (f.test == DROP_GOAL && value != f.j.start) {
+        // TX succeeded without an ACK, but the device ignored the new setpoint.
+        return true;
+    }
     set16(42, value);
-    if (f.test != STALL && f.test != ONE_STEP_LAG) {
+    if (f.test != STALL && f.test != DEADBAND && f.test != ONE_STEP_LAG) {
         set16(56, value);
     }
     f.last = value;
@@ -87,8 +105,13 @@ static void pause_test(int ms)
 }
 static void report(int target_tenths, int pos, int tenths)
 {
-    assert(target_tenths == tenths);
-    assert(pos == f.j.start + counts_from_tenths(target_tenths));
+    if (f.test == DEADBAND) {
+        assert(abs(target_tenths) == 1 && pos == f.j.start && tenths == 0);
+        assert(word_at(&f.j, HD1910_GOAL) == f.j.start + counts_from_tenths(target_tenths));
+    } else {
+        assert(target_tenths == tenths);
+        assert(pos == f.j.start + counts_from_tenths(target_tenths));
+    }
     f.settled++;
 }
 static const char *run_tenths(enum condition test, int goal)
@@ -171,6 +194,23 @@ int main(void)
         assert(angle > 3 && (angle - 3) % step == 0);
         assert(dial_drag(&dial, CX, CY - TRACK_R, -7200, 7200, step, &angle) && angle == 3);
     }
+    for (int sign = -1; sign <= 1; sign += 2) {
+        const int start = sign * (ANGLE_MAX_TENTHS - 1);
+        const int limit = sign * ANGLE_MAX_TENTHS;
+        assert(dial_grab(&dial, CX, CY - TRACK_R, start));
+        assert(dial_drag(&dial, CX + sign, CY - TRACK_R, -7200, 7200, 1, &angle));
+        assert(!dial.moving && angle == start);
+        assert(dial_drag(&dial, CX + sign * 8, CY - TRACK_R, -7200, 7200, 1, &angle));
+        assert(dial.moving && angle == limit);
+        assert(dial_drag(&dial, CX + sign * 6, CY - TRACK_R, -7200, 7200, 1, &angle));
+        assert(abs(angle) < ANGLE_MAX_TENTHS);
+        // Identical encoder feedback, different register readback.
+        assert(!strcmp(run_tenths(DEADBAND, sign), "TIMEOUT"));
+        assert(f.settled == 1 && f.c.reached == sign && f.c.position == f.j.start);
+        assert(!strcmp(run_tenths(DROP_GOAL, sign), "WRITE FAIL"));
+        assert(!f.settled && f.c.reached == INT_MIN && f.releases == 1 && !f.j.final_torque);
+    }
+    puts("OK: endpoint drags, immediate reversal, deadband and missing fine writes in both directions");
     puts("OK: 14401 tenth-degree targets, discrete adjustments, preset changes and tap guard");
     assert(!strcmp(run(NO_TOUCH, 0), "TIMEOUT") && !f.writes && !f.releases);
     for (int i = -244; i <= 113; i++) {

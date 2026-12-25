@@ -93,20 +93,23 @@ static inline bool dial_drag(dial_t *d, int x, int y, int lo, int hi, int step, 
     }
     d->previous = next;
     d->value += delta * 10.f;
+    // Measure finger travel before clamping. At 719.9 degrees only 0.1 remains,
+    // but a deliberate outward drag must still pass the 0.85 degree tap guard.
+    if (!d->moving && fabsf(d->value - d->start) < 8.5f) {
+        *out = d->start;
+        return true;
+    }
+    d->moving = true;
     if (d->value > hi) {
         d->value = (float)hi;
     }
     if (d->value < lo) {
         d->value = (float)lo;
     }
-    // Keep the tap guard in physical degrees, independent of the selected step.
-    if (fabsf(d->value - d->start) >= 8.5f) {
-        d->moving = true;
-    }
     int snapped = d->start + (int)lroundf((d->value - d->start) / step) * step;
     if (d->value >= hi || d->value <= lo) {
         snapped = (int)d->value;
     }
-    *out = d->moving ? dial_clamp(snapped, lo, hi) : d->start;
+    *out = dial_clamp(snapped, lo, hi);
     return true;
 }

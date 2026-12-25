@@ -4,5 +4,3 @@ dependencies:
     path: ../../../components/esp-mosaico-bsp
   mosaico_module_motion_ctrl:
     path: ../../../components/mosaico_module_motion_ctrl
-  mosaico_servo_bus:
-    path: ../../../components/mosaico_servo_bus

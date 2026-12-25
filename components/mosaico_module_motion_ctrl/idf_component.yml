@@ -1,5 +1,5 @@
 version: "0.1.1"
-description: Dual DC motor (DRV8833) and quad 50 Hz servo driver for ESP-Mosaico (Module Motion Control)
+description: Dual DRV8833 DC motors and four selectable PWM or single-wire UART servo ports for ESP-Mosaico
 license: Apache-2.0
 
 targets:
