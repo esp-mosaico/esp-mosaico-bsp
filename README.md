@@ -135,7 +135,7 @@ Up to 12 ESP-Mosaico screens placed edge to edge infer their physical layout fro
 | [`mosaico_module_lighting_ctrl_2`](components/mosaico_module_lighting_ctrl_2) | Module Lighting Control (`board_id = 2`): dual-HTR3229 16 x 16 PWM LED matrix, external strip, and 3-channel MOSFET PWM | Left or right, one module on the shared bus |
 | [`mosaico_module_side_power`](components/mosaico_module_side_power) | Side Power battery rail (`BAT+`) ADC telemetry and Li-ion / 2x AA state-of-charge estimation | Left or right |
 | [`mosaico_module_touch_exp`](components/mosaico_module_touch_exp) | 8 conductive standoff sensors, shared-line 4 x 4 touch matrix, 4-point human-body conduction bridge, and 8 WS2812B LEDs | Left only |
-| [`mosaico_module_motion_ctrl`](components/mosaico_module_motion_ctrl) | Dual DRV8833 DC motor H-bridges (MCPWM) and four 50 Hz servo channels (LEDC) | Left or right |
+| [`mosaico_module_motion_ctrl`](components/mosaico_module_motion_ctrl) | Dual DRV8833 DC motor H-bridges and four independently selectable PWM or single-wire UART servo ports | Left or right |
 | [`mosaico_module_ir_env`](components/mosaico_module_ir_env) | AHT30 temperature/humidity, ALS-PT243 ambient light, 38 kHz NEC/raw IR learning & replay, and optical self-loopback test | Left or right, one module on the shared bus |
 | [`mosaico_module_drive_gen`](components/mosaico_module_drive_gen) | TMI8837 N20 motor drive / harvest hardware interlock, quadrature encoder, and 0.47 F supercap monitor | Left or right |
 | [`mosaico_module_dual_nfc`](components/mosaico_module_dual_nfc) | FSV9512 (PN512-compatible) 13.56 MHz ISO14443A Reader/Writer and Type 2 Tag Card Emulation | Left or right, one module on the shared bus |
@@ -188,6 +188,7 @@ These examples use a Camera module in the left expansion slot through `mosaico_m
 | [`thermal_camera`](examples/thermal_camera) | Thermal module discovery, temperature display, and reconnection retries | One MLX90640 module with a valid EEPROM descriptor |
 | [`relay_control`](examples/relay_control) | Four-channel touch console, all-on/all-off toggle, and module discovery | One Relay module with a valid EEPROM descriptor in either slot |
 | [`matrix_rgb_led`](examples/matrix_rgb_led) | Eight looping 8 x 8 RGB animations with LCD preview, slot discovery, and hot-plug recovery | One Matrix LED module with a valid EEPROM descriptor in either slot |
+| [`servo_bus_dial`](examples/servo_bus_dial) | Touch dial with live tracking and encoder feedback | Right Motion Control module, HD-1910-C001 on SERVO1 |
 | [`education_kit_demo`](examples/education_kit_demo) | Education Kit Hub with automatic slot detection, module controls, and an EEPROM PROGRAM page for writing and verifying a selected slot. | Any supported education module in either slot (Touch Expansion is left-slot only) |
 | [`module_slot_scan`](examples/module_slot_scan) | Split-screen slot monitor with left-slot camera preview, Interaction controls, and names for other identified modules | Modules to insert or remove from the two slots |
 | [`module_eeprom_programmer`](examples/module_eeprom_programmer) | Touchscreen selection, writing, and read-back verification of AT24C02 module descriptors | One module at a time; manufacturing/provisioning tool |
