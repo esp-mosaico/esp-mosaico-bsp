@@ -38,7 +38,7 @@ typedef struct {
 
 typedef struct {
     uint32_t (*ms)(void);
-    void (*report)(int degrees, int counts, int measured_tenths);
+    void (*report)(int target_tenths, int counts, int measured_tenths);
 } angle_io_t;
 
 // Called by the single transport owner. Only preflight is read-only.

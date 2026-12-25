@@ -17,6 +17,7 @@ enum {
     ORANGE = 0xFFAA44,
     RED = 0xFF484E,
     TICKS = 60,
+    THUMB_R = (OUTER_R - INNER_R) / 2,
 };
 
 typedef struct {
@@ -29,7 +30,8 @@ static struct {
     void (*wake)(void);
     pointer_t pointer;
     lv_obj_t *goal, *actual, *status, *power, *hold, *home, *stop;
-    tick_t ticks[TICKS], selected, measured;
+    lv_obj_t *thumb, *adjust, *step_label;
+    tick_t ticks[TICKS], measured;
     const char *last;
     int last_goal, last_position;
 } ui;
@@ -136,7 +138,7 @@ static void refresh(lv_timer_t *timer)
     lv_obj_set_flag(ui.hold, LV_OBJ_FLAG_HIDDEN, !idle);
     lv_obj_set_flag(ui.goal, LV_OBJ_FLAG_HIDDEN, !active);
     lv_obj_set_flag(ui.actual, LV_OBJ_FLAG_HIDDEN, !active);
-    lv_obj_set_flag(ui.selected.line, LV_OBJ_FLAG_HIDDEN, !active);
+    lv_obj_set_flag(ui.adjust, LV_OBJ_FLAG_HIDDEN, !active || stopping);
     lv_obj_set_flag(ui.measured.line, LV_OBJ_FLAG_HIDDEN, position == INT_MIN);
     const lv_opa_t home_opacity = active && !moving && !stopping ? LV_OPA_COVER : LV_OPA_40;
     const lv_opa_t stop_opacity = idle ? LV_OPA_40 : LV_OPA_COVER;
@@ -162,10 +164,19 @@ static void refresh(lv_timer_t *timer)
     }
 
     char text[40];
+    const int step = dial_steps[ui.pointer.step_index];
+    if (step % 10) {
+        snprintf(text, sizeof(text), "STEP %d.%d°", step / 10, step % 10);
+    } else {
+        snprintf(text, sizeof(text), "STEP %d°", step / 10);
+    }
+    set_text(ui.step_label, text);
     if (ui.last_goal != goal) {
-        snprintf(text, sizeof(text), "%d°", goal);
+        snprintf(text, sizeof(text), "%s%d.%d°", goal < 0 ? "-" : "", abs(goal) / 10, abs(goal) % 10);
         set_text(ui.goal, text);
-        set_tick(&ui.selected, goal, TRACK_R + 10, 20);
+        float a = (goal % 3600) * 0.001745329252f;
+        lv_obj_set_pos(ui.thumb, CX - THUMB_R + lroundf(TRACK_R * sinf(a)),
+                       CY - THUMB_R - lroundf(TRACK_R * cosf(a)));
         ui.last_goal = goal;
     }
     if (ui.last_position != position) {
@@ -185,6 +196,23 @@ static void refresh(lv_timer_t *timer)
     set_text(ui.status, stopping ? "STOPPING" : tracking ? drag_status : moving ? "MOVING" : text);
 }
 
+static void create_adjustments(lv_obj_t *screen)
+{
+    ui.adjust = lv_obj_create(screen);
+    lv_obj_remove_style_all(ui.adjust);
+    lv_obj_remove_flag(ui.adjust, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(ui.adjust, 2 * (STEP_X + STEP_R), 2 * STEP_R);
+    lv_obj_set_pos(ui.adjust, CX - STEP_X - STEP_R, STEP_Y - STEP_R);
+    lv_obj_t *less = circle(ui.adjust, STEP_R, STEP_R, STEP_R, DARK);
+    lv_obj_t *more = circle(ui.adjust, STEP_R + 2 * STEP_X, STEP_R, STEP_R, DARK);
+    lv_obj_t *cycle = circle(ui.adjust, STEP_X + STEP_R, STEP_R, STEP_R, 0x302016);
+    lv_obj_set_width(cycle, 96);
+    lv_obj_center(cycle);
+    label(less, 0, &lv_font_montserrat_28, ORANGE, "-");
+    label(more, 0, &lv_font_montserrat_28, ORANGE, "+");
+    ui.step_label = label(cycle, 0, &lv_font_montserrat_14, ORANGE, "");
+}
+
 void dial_ui_create(servo_control_t *control, void (*wake_worker)(void))
 {
     ui.control = control;
@@ -201,13 +229,20 @@ void dial_ui_create(servo_control_t *control, void (*wake_worker)(void))
         make_tick(&ui.ticks[i], major ? MUTED : 0x465D76, major ? 4 : 2);
         set_tick(&ui.ticks[i], i * 6, OUTER_R - 7, major ? 15 : 8);
     }
-    make_tick(&ui.selected, WHITE, 7);
+    ui.thumb = circle(screen, CX, CY - TRACK_R, THUMB_R, 0xFF8225);
+    circle(ui.thumb, THUMB_R, THUMB_R, THUMB_R - 6, WHITE);
+    for (int i = -1; i <= 1; ++i) {
+        lv_obj_t *grip = circle(ui.thumb, THUMB_R + 6 * i, THUMB_R, 2, 0xD9B69C);
+        lv_obj_set_height(grip, i == 0 ? 16 : 12);
+        lv_obj_set_y(grip, THUMB_R - (i == 0 ? 8 : 6));
+    }
+    create_adjustments(screen);
     make_tick(&ui.measured, CYAN, 7);
 
     label(screen, -122, &lv_font_montserrat_20, MUTED, "SERVO01");
-    ui.goal = label(screen, -30, &lv_font_montserrat_48, WHITE, "");
-    ui.actual = label(screen, 36, &lv_font_montserrat_36, CYAN, "--°");
-    ui.status = label(screen, 119, &lv_font_montserrat_16, MUTED, "");
+    ui.goal = label(screen, -57, &lv_font_montserrat_48, WHITE, "");
+    ui.actual = label(screen, 2, &lv_font_montserrat_36, CYAN, "--°");
+    ui.status = label(screen, 109, &lv_font_montserrat_16, MUTED, "");
     ui.power = circle(screen, CX, CY, POWER_R, DARK);
     label(ui.power, -15, &lv_font_montserrat_48, ORANGE, LV_SYMBOL_POWER);
     label(ui.power, 37, &lv_font_montserrat_16, WHITE, "HOLD 1s");

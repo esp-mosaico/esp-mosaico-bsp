@@ -1,7 +1,7 @@
 # Single-wire servo dial
 
 This standalone ESP-IDF example controls one HD-1910-C001 from the Mosaico
-touchscreen. White shows the selected angle. Blue shows the measured angle
+touchscreen. The round white thumb marks the target. Blue shows the measured angle
 from the encoder relative to the position at activation.
 
 <img src="docs/idle.png" alt="Hold the center to enable" width="300"> <img src="docs/moving.png" alt="Tracking 90 degrees while dragging, simulated encoder at 30 degrees" width="300">
@@ -42,11 +42,22 @@ with its actual port. Flashing replaces the installed application and partition 
    direction or grab again while the motor is catching up. Releasing the rim
    or sliding into the center ends tracking at the last valid angle. A tap
    alone sends no target. The motor can continue toward that angle after release.
-3. Once the servo settles, tap **0°** at bottom left to return to the activation position. Press the
-   red square at bottom right to request immediate torque release.
-4. An idle session ends after 30 seconds. The servo can move freely once
+3. Tap **STEP** to cycle through 0.1°, 0.5°, 1° and 5°. Tap **−** or **+**
+   to adjust the current target by one step. Dragging also uses this step
+   relative to the target at touch-down. Changing the preset alone sends no
+   motion command. The setting survives idle release and resets on reboot.
+4. Once the servo settles, tap **0°** at bottom left to return to the
+   activation position. Press the red square at bottom right to request
+   immediate torque release.
+5. An idle session ends after 30 seconds. The servo can move freely once
    torque is off. If the display says **CHECK SERVO POWER**, disconnect power
    and verify torque and travel settings before continuing.
+
+To change presets, edit `dial_steps` in [dial.h](main/dial.h). Each entry
+is a positive number of tenths of a degree. The first entry is the default.
+Use the buttons for fine adjustments. Dragging one pixel can cross several
+steps. The control task rounds the target to the nearest encoder count
+relative to the origin. Physical accuracy depends on the servo and load.
 
 The example supports up to ±720°. Opposite endpoints can be 1440° apart.
 For the factory 0–4095 range, it verifies the write lock, temporarily selects

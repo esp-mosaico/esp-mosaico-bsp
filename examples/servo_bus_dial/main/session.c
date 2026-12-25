@@ -95,8 +95,8 @@ const char *preflight(motor_link_t *bus)
 // Custom single-turn limits are never widened.
 static inline int extent(int space)
 {
-    const int degrees = (space > 16 ? space - 16 : 0) * 360 / HD1910_COUNTS;
-    return degrees > ANGLE_MAX ? ANGLE_MAX : degrees;
+    const int target_tenths = (space > 16 ? space - 16 : 0) * 3600 / HD1910_COUNTS;
+    return target_tenths > ANGLE_MAX_TENTHS ? ANGLE_MAX_TENTHS : target_tenths;
 }
 
 static inline bool angle_release(motor_link_t *bus)
@@ -145,11 +145,11 @@ const char *angle_follow(motor_link_t *bus, servo_control_t *c, const angle_io_t
     }
     c->zero = state->start;
     if (state->motor.multi) {
-        if (abs(c->zero) > HD1910_MAX_MULTI - angle_counts(ANGLE_MAX)) {
+        if (abs(c->zero) > HD1910_MAX_MULTI - counts_from_tenths(ANGLE_MAX_TENTHS)) {
             return "LIMIT";
         }
-        c->low = -ANGLE_MAX;
-        c->high = ANGLE_MAX;
+        c->low = -ANGLE_MAX_TENTHS;
+        c->high = ANGLE_MAX_TENTHS;
     } else {
         c->low = -extent(c->zero - word_at(state, HD1910_MIN));
         c->high = extent(word_at(state, HD1910_MAX) - c->zero);
@@ -166,13 +166,13 @@ const char *angle_follow(motor_link_t *bus, servo_control_t *c, const angle_io_t
     atomic_store(&c->phase, SERVO_ACTIVE);
     while (!atomic_load(&c->stop)) {
         const uint32_t now = io->ms();
-        const int deg = atomic_load(&c->target);
-        if (deg < c->low || deg > c->high) {
+        const int target_tenths = atomic_load(&c->target);
+        if (target_tenths < c->low || target_tenths > c->high) {
             label = "LIMIT";
             break;
         }
-        if (deg != desired) {
-            desired = deg;
+        if (target_tenths != desired) {
+            desired = target_tenths;
             atomic_store(&c->reached, INT_MIN);
             changed = now;
             reported = false;
@@ -215,7 +215,7 @@ const char *angle_follow(motor_link_t *bus, servo_control_t *c, const angle_io_t
             label = "BLOCKED";
             break;
         }
-        const int goal = c->zero + angle_counts(desired);
+        const int goal = c->zero + counts_from_tenths(desired);
         if (goal != command) {
             if (atomic_load(&c->stop)) {
                 break;
@@ -327,7 +327,7 @@ const char *dial_session(motor_link_t *bus, servo_control_t *c, const angle_io_t
         int delta = abs(start - previous) % HD1910_COUNTS;
         if (healthy(state) && (delta <= 5 || delta >= HD1910_COUNTS - 5) &&
             (word_at(state, HD1910_SPEED) & 32767) <= 10 &&
-            abs(start) <= HD1910_MAX_MULTI - angle_counts(ANGLE_MAX)) {
+            abs(start) <= HD1910_MAX_MULTI - counts_from_tenths(ANGLE_MAX_TENTHS)) {
             state->start = state->end = start;
             result = c ? angle_follow(bus, c, io) : "RANGE OK";
         }

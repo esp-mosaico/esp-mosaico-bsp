@@ -89,13 +89,13 @@ static void wait_test(int ms)
     fixture.time += ms + 10;
     assert(fixture.time < 65000);
 }
-static void report(int degrees, int pos, int tenths)
+static void report(int target_tenths, int pos, int tenths)
 {
-    assert(abs(degrees * 10 - tenths) <= 1);
-    assert(pos == fixture.j.start + angle_counts(degrees));
+    assert(target_tenths == tenths);
+    assert(pos == fixture.j.start + counts_from_tenths(target_tenths));
     fixture.settled++;
     if (fixture.flip && fixture.settled == 1) {
-        fixture.goal = -720;
+        fixture.goal = -7200;
     }
 }
 static void setup(int zero)
@@ -121,7 +121,7 @@ static const char *run(bool probe, int goal)
 {
     motor_link_t bus = { NULL, exchange, wait_test, &fixture.j };
     angle_io_t io = { now, report };
-    fixture.goal = goal;
+    fixture.goal = 10 * goal;
     assert(!strcmp(preflight(&bus), "READY"));
     return dial_session(&bus, probe ? NULL : &fixture.c, &io);
 }
@@ -144,7 +144,8 @@ static void rearm_after_idle(void)
         fixture.time = 0;
         fixture.c = (servo_control_t){ 0 };
         assert(!strcmp(run(false, 30), "TIMEOUT"));
-        assert(fixture.c.zero == pos && fixture.last == pos + angle_counts(30) && fixture.settled == 1);
+        assert(fixture.c.zero == pos && fixture.last == pos + counts_from_tenths(10 * 30) &&
+               fixture.settled == 1);
         assert(fixture.limits == 4 && !fixture.j.motor.reg[40] && word_at(&fixture.j, 11) == 4095);
     }
     setup(0x995a);
@@ -196,7 +197,7 @@ int main(void)
         for (int target = -720; target <= 720; target++) {
             setup(zero);
             assert(!strcmp(run(false, target), "TIMEOUT"));
-            assert(fixture.c.position == zero + angle_counts(target));
+            assert(fixture.c.position == zero + counts_from_tenths(10 * target));
             assert(!fixture.j.motor.reg[40] && fixture.j.motor.reg[55] && word_at(&fixture.j, 11) == 4095);
             assert(fixture.limits == 2 && fixture.settled == (target != 0));
         }

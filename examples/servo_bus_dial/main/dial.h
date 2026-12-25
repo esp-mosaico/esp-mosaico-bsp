@@ -8,7 +8,7 @@
 #include <math.h>
 #include <stdlib.h>
 
-enum { CX = 240, CY = 240, OUTER_R = 224, INNER_R = 172, TRACK_R = 186, FEEDBACK_R = 161 };
+enum { CX = 240, CY = 240, OUTER_R = 224, INNER_R = 172, TRACK_R = 198, FEEDBACK_R = 161 };
 enum { GRAB_MIN_R = 128, GRAB_MAX_R = 234, DRAG_MIN_R = 120, DRAG_MAX_R = 245 };
 // The corner controls lie outside the dial hit area.
 enum { POWER_R = 93, HOME_X = 50, STOP_X = 430, CONTROL_Y = 430, CONTROL_R = 33 };
@@ -18,8 +18,36 @@ static inline bool in_control(int x, int y, int center_x)
     return dx * dx + dy * dy <= CONTROL_R * CONTROL_R;
 }
 
+// Step sizes are positive tenths of a degree. The first preset is the boot default.
+static const int dial_steps[] = { 1, 5, 10, 50 };
+enum { STEP_COUNT = sizeof(dial_steps) / sizeof(dial_steps[0]), STEP_Y = 302, STEP_X = 76, STEP_R = 22 };
+typedef enum { STEP_NONE, STEP_LESS, STEP_CYCLE, STEP_MORE } step_key_t;
+
+static inline step_key_t step_hit(int x, int y)
+{
+    const int dx = abs(x - CX), dy = y - STEP_Y;
+    if (abs(dy) <= STEP_R && dx <= 48) {
+        return STEP_CYCLE;
+    }
+    if ((dx - STEP_X) * (dx - STEP_X) + dy * dy <= STEP_R * STEP_R) {
+        return x < CX ? STEP_LESS : STEP_MORE;
+    }
+    return STEP_NONE;
+}
+
+static inline int dial_clamp(int value, int lo, int hi)
+{
+    return value < lo ? lo : value > hi ? hi : value;
+}
+
+static inline int dial_nudge(int target, step_key_t key, int step, int lo, int hi)
+{
+    const int delta = key == STEP_LESS ? -step : key == STEP_MORE ? step : 0;
+    return dial_clamp(target + delta, lo, hi);
+}
+
 typedef struct {
-    float previous, value;
+    float previous, value; // polar degrees, accumulated target in tenths
     int start;
     bool moving;
 } dial_t;
@@ -46,7 +74,7 @@ static inline bool dial_grab(dial_t *d, int x, int y, int target)
 
 // Unwrap successive angles, never the full displacement. Regrabbing elsewhere
 // preserves the last setpoint. A center crossing or a large gap ends tracking at the last valid angle.
-static inline bool dial_drag(dial_t *d, int x, int y, int lo, int hi, int *out)
+static inline bool dial_drag(dial_t *d, int x, int y, int lo, int hi, int step, int *out)
 {
     int r = radius2(x, y);
     if (r < DRAG_MIN_R * DRAG_MIN_R || r > DRAG_MAX_R * DRAG_MAX_R) {
@@ -64,16 +92,21 @@ static inline bool dial_drag(dial_t *d, int x, int y, int lo, int hi, int *out)
         return false;
     }
     d->previous = next;
-    d->value += delta;
+    d->value += delta * 10.f;
     if (d->value > hi) {
         d->value = (float)hi;
     }
     if (d->value < lo) {
         d->value = (float)lo;
     }
-    if (fabsf(d->value - d->start) >= 0.85f) {
+    // Keep the tap guard in physical degrees, independent of the selected step.
+    if (fabsf(d->value - d->start) >= 8.5f) {
         d->moving = true;
     }
-    *out = d->moving ? (int)lroundf(d->value) : d->start;
+    int snapped = d->start + (int)lroundf((d->value - d->start) / step) * step;
+    if (d->value >= hi || d->value <= lo) {
+        snapped = (int)d->value;
+    }
+    *out = d->moving ? dial_clamp(snapped, lo, hi) : d->start;
     return true;
 }
