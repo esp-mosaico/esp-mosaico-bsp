@@ -51,6 +51,15 @@ multi-turn operation and restores the range after releasing torque. It leaves
 custom single-turn limits in place. It never unlocks EEPROM. On loss of
 communication neither release nor restoration can be guaranteed.
 
+### Re-enabling after idle release
+
+Some HD-1910-C001 units keep reporting a signed multi-turn position after
+the upper bound returns to 4095. For example, 0x995A encodes −6490 counts.
+With the factory bounds, write lock set, torque off and normal telemetry,
+the app checks two stationary samples 60 ms apart. It uses that signed
+reference to verify position continuity when it re-enters multi-turn mode.
+Custom single-turn bounds still apply.
+
 ## Code path
 
 - [main.c](main/main.c) claims one slot through Motion Control, disables servo

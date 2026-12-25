@@ -17,13 +17,30 @@ static inline bool feedback(motor_link_t *bus)
     return true;
 }
 
-static inline bool healthy(const motor_state_t *state)
+static inline bool telemetry_ok(const motor_state_t *state)
 {
     const uint8_t *r = state->motor.reg;
     return !r[HD1910_STATUS] && !r[HD1910_ALARM] && r[HD1910_VOLTAGE] >= 40 && r[HD1910_VOLTAGE] <= 84 &&
-           r[HD1910_TEMP] < 60 &&
-           abs(encoder_at(state, HD1910_POSITION)) <=
-               (state->motor.multi ? HD1910_MAX_MULTI : (HD1910_COUNTS - 1));
+           r[HD1910_TEMP] < 60;
+}
+
+static inline bool healthy(const motor_state_t *state)
+{
+    return telemetry_ok(state) && abs(encoder_at(state, HD1910_POSITION)) <=
+                                      (state->motor.multi ? HD1910_MAX_MULTI : (HD1910_COUNTS - 1));
+}
+
+// With torque off, restoring the factory bounds can leave a signed multi-turn
+// position in RAM. Only use it as a reference for the next range verification.
+// Do not mark the motor multi-turn or use this exception for motion commands.
+static inline bool retained_sample(const motor_state_t *state)
+{
+    const uint8_t *r = state->motor.reg;
+    const int raw = word_at(state, HD1910_POSITION);
+    return raw >= HD1910_COUNTS && raw != 0x8000 && abs(hd1910_signed(raw)) <= HD1910_MAX_MULTI &&
+           hd1910_identified(&state->motor) && r[HD1910_MODE] == 4 && r[HD1910_LOCK] == 1 &&
+           !word_at(state, HD1910_MIN) && word_at(state, HD1910_MAX) == HD1910_COUNTS - 1 && !r[HD1910_TORQUE] &&
+           !(r[HD1910_MOVING] & 1) && (word_at(state, HD1910_SPEED) & 32767) <= 10 && telemetry_ok(state);
 }
 
 // Read twice before any write. Require a stationary HD-1910-C001 in position mode.
@@ -41,23 +58,31 @@ const char *preflight(motor_link_t *bus)
     }
     const int lo = word_at(state, HD1910_MIN), hi = word_at(state, HD1910_MAX);
     state->motor.multi = !lo && !hi;
-    if (!healthy(state)) {
+    const bool retained = retained_sample(state);
+    if (!retained && !healthy(state)) {
         return "FAULT";
     }
     if (r[HD1910_TORQUE]) {
         return "BUSY";
     }
-    const int first = encoder_at(state, HD1910_POSITION);
+    const int first =
+        retained ? hd1910_signed(word_at(state, HD1910_POSITION)) : encoder_at(state, HD1910_POSITION);
     bus->pause_ms(60);
     if (!feedback(bus)) {
         return "READ FAIL";
     }
     state->end = state->start = encoder_at(state, HD1910_POSITION);
     state->initial_torque = state->final_torque = r[HD1910_TORQUE];
-    if (!healthy(state)) {
+    if (retained) {
+        if (!retained_sample(state)) {
+            return "LIMIT";
+        }
+        state->end = state->start = hd1910_signed(word_at(state, HD1910_POSITION));
+    } else if (!healthy(state)) {
         return "FAULT";
     }
-    if (!state->motor.multi && (lo >= hi || hi >= HD1910_COUNTS || state->start < lo || state->start > hi)) {
+    if (!retained && !state->motor.multi &&
+        (lo >= hi || hi >= HD1910_COUNTS || state->start < lo || state->start > hi)) {
         return "LIMIT";
     }
     if (abs(first - state->start) > 4 || (r[HD1910_MOVING] & 1) || (word_at(state, HD1910_SPEED) & 32767) > 10 ||

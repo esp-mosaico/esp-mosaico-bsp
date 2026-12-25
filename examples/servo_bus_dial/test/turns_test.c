@@ -12,6 +12,7 @@ static struct {
     servo_ff_t ff;
     servo_control_t c;
     int goals, torque, limits, last, time, goal, settled;
+    bool retain_count, jump;
     bool lose_ack, reject, fail_restore, stop, flip;
 } fixture;
 static int check_frame(void *ctx, const uint8_t *tx, size_t n, uint8_t *rx, size_t cap, unsigned timeout)
@@ -50,7 +51,10 @@ static bool exchange(void *ctx, bool write, int addr, int value)
             return false;
         }
         set16(11, value);
-        if (value == 4095) {
+        if (value == 0 && fixture.jump) {
+            set16(56, 2010);
+        }
+        if (value == 4095 && !fixture.retain_count) {
             set16(56, fixture.last & 4095);
         }
         return !fixture.lose_ack;
@@ -121,8 +125,69 @@ static const char *run(bool probe, int goal)
     assert(!strcmp(preflight(&bus), "READY"));
     return dial_session(&bus, probe ? NULL : &fixture.c, &io);
 }
+
+// Following release the HD-1910 can restore 0..4095 but keep a signed position.
+// Replay both directions, including the observed 0x995a after a negative turn.
+static void rearm_after_idle(void)
+{
+    const int starts[] = { -6490, 6182, -1, 4096 };
+    for (size_t i = 0; i < sizeof(starts) / sizeof(starts[0]); i++) {
+        const int pos = starts[i];
+        const int raw = pos < 0 ? 0x8000 | -pos : pos;
+        setup(raw);
+        fixture.last = pos;
+        fixture.retain_count = true;
+        set16(42, raw + 1);
+        assert(!strcmp(run(false, 0), "TIMEOUT"));
+        assert(fixture.c.zero == pos && fixture.c.position == pos && !fixture.goals && !fixture.torque);
+        assert(fixture.limits == 2 && word_at(&fixture.j, 11) == 4095 && word_at(&fixture.j, 56) == raw);
+        fixture.time = 0;
+        fixture.c = (servo_control_t){ 0 };
+        assert(!strcmp(run(false, 30), "TIMEOUT"));
+        assert(fixture.c.zero == pos && fixture.last == pos + angle_counts(30) && fixture.settled == 1);
+        assert(fixture.limits == 4 && !fixture.j.motor.reg[40] && word_at(&fixture.j, 11) == 4095);
+    }
+    setup(0x995a);
+    fixture.jump = true;
+    assert(!strcmp(run(false, 0), "RANGE FAIL") && !fixture.goals && !fixture.torque && fixture.limits == 2);
+    for (int fault = 0; fault < 8; ++fault) {
+        setup(0x995a);
+        uint8_t *r = fixture.j.motor.reg;
+        switch (fault) {
+        case 0:
+            set16(11, 3000);
+            break;
+        case 1:
+            r[55] = 0;
+            break;
+        case 2:
+            r[40] = 1;
+            break;
+        case 3:
+            r[63] = 65;
+            break;
+        case 4:
+            r[65] = 1;
+            break;
+        case 5:
+            r[62] = 35;
+            break;
+        case 6:
+            set16(56, 0xffff);
+            break;
+        case 7:
+            r[66] = 1;
+            break;
+        }
+        motor_link_t bus = { NULL, exchange, wait_test, &fixture.j };
+        assert(strcmp(preflight(&bus), "READY") && !fixture.limits && !fixture.goals && !fixture.torque);
+    }
+    puts("OK: re-arm after idle with retained signed feedback, continuity and fault guards");
+}
+
 int main(void)
 {
+    rearm_after_idle();
     setup(1980);
     assert(!strcmp(run(true, 0), "RANGE OK"));
     assert(fixture.limits == 2 && !fixture.goals && !fixture.torque);
