@@ -21,12 +21,20 @@ int main(void)
     c.phase = SERVO_ACTIVE;
     pointer_down(&p, &c, CX, 30, 0);
     pointer_move(&p, &c, CX + 105, CY - 182);
-    assert(c.target == 0 && p.preview == 30);
-    pointer_move(&p, &c, CX, CY);
-    assert(!pointer_up(&p, &c, 0) && !c.target);
-    pointer_down(&p, &c, CX, 30, 0);
+    assert(c.target == 30);
+    pointer_move(&p, &c, CX + 182, CY - 105);
+    assert(c.target == 60);
     pointer_move(&p, &c, CX + 105, CY - 182);
+    assert(c.target == 30);
+    pointer_move(&p, &c, CX, CY);
     assert(!pointer_up(&p, &c, 0) && c.target == 30);
+    pointer_down(&p, &c, CX, 30, 0);
+    assert(!pointer_up(&p, &c, 0) && c.target == 30);
+    pointer_down(&p, &c, CX, 30, 0);
+    pointer_move(&p, &c, CX - 105, CY - 182);
+    assert(c.target == 0);
+    pointer_move(&p, &c, CX, 30);
+    assert(c.target == 30 && !pointer_up(&p, &c, 0) && c.target == 30);
     pointer_down(&p, &c, HOME_X, CONTROL_Y, 0);
     assert(!pointer_up(&p, &c, 0) && c.target == 30);
     c.reached = 30;
@@ -34,5 +42,8 @@ int main(void)
     assert(c.target == 30 && !pointer_up(&p, &c, 0) && !c.target);
     pointer_down(&p, &c, STOP_X, CONTROL_Y, 0);
     assert(c.stop);
-    puts("OK: hold, cancel, preview, commit on release, busy, home and immediate stop");
+    pointer_down(&p, &c, CX, 30, 0);
+    pointer_move(&p, &c, CX + 105, CY - 182);
+    assert(c.target == 0);
+    puts("OK: hold, cancel, live drag, reversal, re-grab, tap, home and immediate stop");
 }

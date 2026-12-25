@@ -100,7 +100,9 @@ static void pointer_event(lv_event_t *event)
     if (code == LV_EVENT_PRESSED) {
         pointer_down(&ui.pointer, ui.control, point.x, point.y, lv_tick_get());
     } else {
-        pointer_move(&ui.pointer, ui.control, point.x, point.y);
+        if (code == LV_EVENT_PRESSING || ui.pointer.gesture != DRAG) {
+            pointer_move(&ui.pointer, ui.control, point.x, point.y);
+        }
         if (code == LV_EVENT_RELEASED && pointer_up(&ui.pointer, ui.control, lv_tick_get())) {
             ui.last = NULL;
             ui.wake();
@@ -125,11 +127,10 @@ static void refresh(lv_timer_t *timer)
     const bool active = phase == SERVO_ACTIVE;
     const bool idle = phase == SERVO_IDLE;
     const bool hold = ui.pointer.gesture == HOLD;
-    const bool preview = ui.pointer.gesture == DRAG;
+    const bool tracking = ui.pointer.gesture == DRAG && ui.pointer.dial.moving;
     const bool stopping = !idle && atomic_load(&c->stop);
-    const int target = atomic_load(&c->target);
-    const bool moving = active && target != atomic_load(&c->reached);
-    const int goal = preview ? ui.pointer.preview : target;
+    const int goal = atomic_load(&c->target);
+    const bool moving = active && goal != atomic_load(&c->reached);
     const int position = active ? atomic_load(&c->position) : INT_MIN;
     lv_obj_set_flag(ui.power, LV_OBJ_FLAG_HIDDEN, !idle);
     lv_obj_set_flag(ui.hold, LV_OBJ_FLAG_HIDDEN, !idle);
@@ -180,7 +181,8 @@ static void refresh(lv_timer_t *timer)
     }
     snprintf(text, sizeof(text), "%s   %ds", atomic_load(&c->energized) ? "HOLDING" : "READY",
              atomic_load(&c->remaining));
-    set_text(ui.status, stopping ? "STOPPING" : preview ? "RELEASE TO MOVE" : moving ? "MOVING" : text);
+    const char *drag_status = goal == c->low || goal == c->high ? "AT LIMIT" : "TRACKING";
+    set_text(ui.status, stopping ? "STOPPING" : tracking ? drag_status : moving ? "MOVING" : text);
 }
 
 void dial_ui_create(servo_control_t *control, void (*wake_worker)(void))

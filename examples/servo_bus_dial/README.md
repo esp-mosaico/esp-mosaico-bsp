@@ -4,7 +4,7 @@ This standalone ESP-IDF example controls one HD-1910-C001 from the Mosaico
 touchscreen. White shows the selected angle. Blue shows the measured angle
 from the encoder relative to the position at activation.
 
-<img src="docs/idle.png" alt="Hold the center to enable" width="300"> <img src="docs/moving.png" alt="Simulated motion toward 90 degrees, encoder at 52 degrees" width="300">
+<img src="docs/idle.png" alt="Hold the center to enable" width="300"> <img src="docs/moving.png" alt="Tracking 90 degrees while dragging, simulated encoder at 30 degrees" width="300">
 
 These previews use the example's LVGL code and simulated input and feedback.
 
@@ -36,10 +36,11 @@ with its actual port. Flashing replaces the installed application and partition 
 1. Hold the center for one second and release to enable. The app checks the
    board, model, operating mode, torque and position before accepting a target.
    Activation captures zero and sends no position command.
-2. Drag around the rim to preview a relative angle. Slide inward to cancel.
-   Release on the rim to execute. The app waits for the current move to settle
-   before taking another target.
-3. Tap **0°** at bottom left to return to the activation position. Press the
+2. Drag around the rim. Motion starts **while your finger is down**. Reverse
+   direction or grab again while the motor is catching up. Releasing the rim
+   or sliding into the center ends tracking at the last valid angle. A tap
+   alone sends no target. The motor can continue toward that angle after release.
+3. Once the servo settles, tap **0°** at bottom left to return to the activation position. Press the
    red square at bottom right to request immediate torque release.
 4. An idle session ends after 30 seconds. The servo can move freely once
    torque is off. If the display says **CHECK SERVO POWER**, disconnect power
@@ -66,7 +67,7 @@ Custom single-turn bounds still apply.
   PWM at open, resolves index 0 and runs UART1 on that GPIO. The GPIO index
   and the bus ID are independent. The UART closes before the slot is released.
 - [gesture.h](main/gesture.h) and [dial_ui.c](main/dial_ui.c) handle LVGL input,
-  preview and release. The display task never waits for serial I/O.
+  live target updates and release. The display task never waits for serial I/O.
 - [session.c](main/session.c) checks the servo, steps toward targets, watches
   encoder progress and verifies cleanup. [mosaico_servo_bus](../../components/mosaico_servo_bus)
   implements the transport and packet codec.

@@ -129,8 +129,8 @@ static inline bool engage_at_zero(motor_link_t *bus, servo_control_t *c)
     return feedback(bus) && healthy(state) && state->motor.reg[HD1910_TORQUE] == 1;
 }
 
-// The renderer hands off a target only on release. Commands are bounded steps, regardless of
-// how fast the pointer moves. Inactivity is timed on the device, outside the display task.
+// Sample the newest target each iteration. Intermediate touches are not queued.
+// The bounded step and feedback checks still apply during a drag or a reversal.
 const char *angle_follow(motor_link_t *bus, servo_control_t *c, const angle_io_t *io)
 {
     motor_state_t *state = bus->state;
@@ -173,6 +173,7 @@ const char *angle_follow(motor_link_t *bus, servo_control_t *c, const angle_io_t
         }
         if (deg != desired) {
             desired = deg;
+            atomic_store(&c->reached, INT_MIN);
             changed = now;
             reported = false;
         }

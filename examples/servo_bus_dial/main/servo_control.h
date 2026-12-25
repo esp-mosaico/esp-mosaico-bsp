@@ -16,7 +16,7 @@ typedef enum { SERVO_IDLE, SERVO_CHECK, SERVO_ACTIVE, SERVO_DONE } servo_phase_t
 typedef struct servo_control {
     atomic_int phase;
     atomic_bool stop;
-    atomic_int target;   // committed on release, whole degrees relative to zero
+    atomic_int target;   // latest requested angle in whole degrees from zero
     atomic_int reached;  // worker acknowledgement for the last settled request
     atomic_int position; // signed absolute count, INT_MIN if unknown
     atomic_int remaining;

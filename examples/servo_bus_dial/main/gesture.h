@@ -16,7 +16,6 @@ typedef struct {
     gesture_t gesture;
     uint32_t start_ms;
     dial_t dial;
-    int preview;
 } pointer_t;
 
 static inline void pointer_down(pointer_t *p, servo_control_t *c, int x, int y, uint32_t now)
@@ -30,13 +29,9 @@ static inline void pointer_down(pointer_t *p, servo_control_t *c, int x, int y, 
         atomic_store(&c->stop, true);
     } else if (phase == SERVO_ACTIVE && !atomic_load(&c->stop)) {
         int target = atomic_load(&c->target);
-        if (atomic_load(&c->reached) != target) {
-            return;
-        }
-        if (in_control(x, y, HOME_X)) {
+        if (in_control(x, y, HOME_X) && atomic_load(&c->reached) == target) {
             p->gesture = HOME;
         } else if (dial_grab(&p->dial, x, y, target)) {
-            p->preview = target;
             p->gesture = DRAG;
         }
     }
@@ -45,9 +40,17 @@ static inline void pointer_down(pointer_t *p, servo_control_t *c, int x, int y, 
 static inline void pointer_move(pointer_t *p, servo_control_t *c, int x, int y)
 {
     if ((p->gesture == HOLD && radius2(x, y) > POWER_R * POWER_R) ||
-        (p->gesture == HOME && !in_control(x, y, HOME_X)) ||
-        (p->gesture == DRAG && !dial_drag(&p->dial, x, y, c->low, c->high, &p->preview))) {
+        (p->gesture == HOME && !in_control(x, y, HOME_X))) {
         p->gesture = NONE;
+    }
+    if (p->gesture != DRAG || atomic_load(&c->phase) != SERVO_ACTIVE || atomic_load(&c->stop)) {
+        return;
+    }
+    int target;
+    if (!dial_drag(&p->dial, x, y, c->low, c->high, &target)) {
+        p->gesture = NONE;
+    } else if (p->dial.moving && target != atomic_load(&c->target)) {
+        atomic_store(&c->target, target);
     }
 }
 
@@ -66,12 +69,8 @@ static inline bool pointer_up(pointer_t *p, servo_control_t *c, uint32_t now)
         atomic_store(&c->phase, SERVO_CHECK);
         return true;
     }
-    if (phase == SERVO_ACTIVE && !atomic_load(&c->stop)) {
-        if (previous == HOME) {
-            atomic_store(&c->target, 0);
-        } else if (previous == DRAG && p->dial.moving) {
-            atomic_store(&c->target, p->preview);
-        }
+    if (phase == SERVO_ACTIVE && previous == HOME && !atomic_load(&c->stop)) {
+        atomic_store(&c->target, 0);
     }
     return false;
 }

@@ -44,7 +44,7 @@ static inline bool dial_grab(dial_t *d, int x, int y, int target)
 }
 
 // Unwrap successive angles, never the full displacement. Regrabbing elsewhere
-// preserves the last setpoint. Crossing the centre or a large gap cancels.
+// preserves the last setpoint. A center crossing or a large gap ends tracking at the last valid angle.
 static inline bool dial_drag(dial_t *d, int x, int y, int lo, int hi, int *out)
 {
     int r = radius2(x, y);

@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <assert.h>
 
-enum condition { NORMAL, NO_TOUCH, STALL, LOST, HOT, STOP, TOO_FAR, BAD_RELEASE, ONE_STEP_LAG, REVERSE };
+enum condition { NORMAL, NO_TOUCH, STALL, LOST, HOT, STOP, TOO_FAR, BAD_RELEASE, ONE_STEP_LAG, REVERSE, LIVE };
 static struct {
     servo_control_t c;
     motor_state_t j;
@@ -59,6 +59,15 @@ static uint32_t now(void)
     }
     if (f.test == STOP && f.time >= 80) {
         f.c.stop = true;
+    }
+    // Change direction twice before either earlier target can settle.
+    if (f.test == LIVE && f.time >= 120 && f.c.target == 90) {
+        assert(f.last > f.j.start && f.c.reached == INT_MIN);
+        f.c.target = -80;
+    }
+    if (f.test == LIVE && f.time >= 360 && f.c.target == -80) {
+        assert(f.last < f.j.start && f.c.reached == INT_MIN);
+        f.c.target = 15;
     }
     return f.time;
 }
@@ -141,10 +150,12 @@ int main(void)
     assert(!strcmp(run(TOO_FAR, 114), "LIMIT") && !f.writes);
     assert(!strcmp(run(TOO_FAR, -245), "LIMIT") && !f.writes);
     assert(!strcmp(run(REVERSE, 90), "TIMEOUT") && f.settled == 2 && !f.j.final_torque);
+    assert(!strcmp(run(LIVE, 90), "TIMEOUT") && f.settled == 1 && f.releases == 1);
+    assert(f.last == f.j.start + angle_counts(15) && !f.j.final_torque);
     assert(!strcmp(run(STALL, 20), "BLOCKED") && f.releases == 1);
     assert(!strcmp(run(LOST, 30), "READ FAIL") && f.releases == 1);
     assert(!strcmp(run(HOT, 20), "FAULT") && f.releases == 1);
     assert(!strcmp(run(STOP, 40), "STOPPED") && f.releases == 1);
     assert(!strcmp(run(BAD_RELEASE, -20), "NO VERIFY") && f.j.final_torque < 0);
-    puts("OK: angular unwrap, bounded targets, reversal, stall, heat, loss, stop, inactivity & torque");
+    puts("OK: angular unwrap, bounded targets, live reversal, stall, heat, loss, stop, inactivity & torque");
 }
