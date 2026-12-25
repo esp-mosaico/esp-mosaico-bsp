@@ -452,6 +452,17 @@ esp_err_t mosaico_motion_ctrl_servo_set_angle(mosaico_motion_ctrl_handle_t handl
     return mosaico_motion_ctrl_servo_set_pulse_us(handle, servo_index, pulse_us);
 }
 
+esp_err_t mosaico_motion_ctrl_get_servo_gpio(mosaico_motion_ctrl_handle_t handle,
+                                            uint8_t servo_index, gpio_num_t *out_gpio)
+{
+    ESP_RETURN_ON_FALSE(handle && out_gpio && servo_index < MOSAICO_MOTION_CTRL_SERVO_COUNT,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid servo GPIO query");
+    ESP_RETURN_ON_FALSE(!(handle->config.servo_enable_mask & (1U << servo_index)),
+                        ESP_ERR_INVALID_STATE, TAG, "servo header reserved for PWM");
+    *out_gpio = handle->servo_io[servo_index];
+    return ESP_OK;
+}
+
 esp_err_t mosaico_motion_ctrl_get_slot(mosaico_motion_ctrl_handle_t handle,
                                        mosaico_module_mgr_slot_t *out_slot)
 {

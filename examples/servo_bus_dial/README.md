@@ -1,0 +1,70 @@
+# Single-wire servo dial
+
+This standalone ESP-IDF example controls one HD-1910-C001 from the Mosaico
+touchscreen. White shows the selected angle. Blue shows the measured angle
+from the encoder relative to the position at activation.
+
+<img src="docs/idle.png" alt="Hold the center to enable" width="300"> <img src="docs/moving.png" alt="Simulated motion toward 90 degrees, encoder at 52 degrees" width="300">
+
+These previews use the example's LVGL code and simulated input and feedback.
+
+## Hardware
+
+- ESP-Mosaico CoreBoard, ESP32-S31 and ESP-IDF 6.2 or later.
+- Motion Control module with a valid EEPROM descriptor in the **right** slot.
+- One HD-1910-C001 on **SERVO1** (J505), ID 1, 1 Mbaud, mode 4.
+  Disconnect power before wiring. Verify signal, power and ground against the
+  connector labels and confirm 3.3 V GPIO compatibility in both directions.
+  Use suitable level translation if required.
+- Leave the horn unloaded and clear its full travel. Keep a hardware power
+  disconnect within reach. Software stop depends on a working serial link.
+
+## Build
+
+From this directory in an activated ESP-IDF environment, run
+
+```sh
+idf.py -B build-ci build
+```
+
+The project uses the adjacent repository components. To install the standalone
+firmware on a development board, run `idf.py -B build-ci -p PORT flash monitor`
+with its actual port. Flashing replaces the installed application and partition table.
+
+## Use the dial
+
+1. Hold the center for one second and release to enable. The app checks the
+   board, model, operating mode, torque and position before accepting a target.
+   Activation captures zero and sends no position command.
+2. Drag around the rim to preview a relative angle. Slide inward to cancel.
+   Release on the rim to execute. The app waits for the current move to settle
+   before taking another target.
+3. Tap **0°** at bottom left to return to the activation position. Press the
+   red square at bottom right to request immediate torque release.
+4. An idle session ends after 30 seconds. The servo can move freely once
+   torque is off. If the display says **CHECK SERVO POWER**, disconnect power
+   and verify torque and travel settings before continuing.
+
+The example supports up to ±720°. Opposite endpoints can be 1440° apart.
+For the factory 0–4095 range, it verifies the write lock, temporarily selects
+multi-turn operation and restores the range after releasing torque. It leaves
+custom single-turn limits in place. It never unlocks EEPROM. On loss of
+communication neither release nor restoration can be guaranteed.
+
+## Code path
+
+- [main.c](main/main.c) claims one slot through Motion Control, disables servo
+  PWM at open, resolves index 0 and runs UART1 on that GPIO. The GPIO index
+  and the bus ID are independent. The UART closes before the slot is released.
+- [gesture.h](main/gesture.h) and [dial_ui.c](main/dial_ui.c) handle LVGL input,
+  preview and release. The display task never waits for serial I/O.
+- [session.c](main/session.c) checks the servo, steps toward targets, watches
+  encoder progress and verifies cleanup. [mosaico_servo_bus](../../components/mosaico_servo_bus)
+  implements the transport and packet codec.
+
+## Host tests
+
+Run `test/run.sh` with a C11 compiler or `SANITIZE=1 test/run.sh` with
+AddressSanitizer and UndefinedBehaviorSanitizer. Tests use synthesized replies,
+a captured register snapshot and simulated motion. Check physical turnaround
+timing, signal levels and travel on hardware separately.

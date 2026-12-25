@@ -104,6 +104,7 @@ File storage adds a 128 KiB PSRAM read cache. Explicit clock/configuration overr
 | --- | --- |
 | [`esp-mosaico-bsp`](components/esp-mosaico-bsp) | Board-level display, touch, audio, sensors, storage, power, input, and expansion-slot APIs |
 | [`mosaico_module_mgr`](components/mosaico_module_mgr) | Expansion-module discovery, descriptor validation, and exclusive slot lifecycle management |
+| [`mosaico_servo_bus`](components/mosaico_servo_bus) | Single-wire half-duplex UART, FF FF packets, encoder decoding and HD-1910-C001 support |
 | [`mosaico_interaction`](components/mosaico_interaction) | Hardware-independent magnetic classification, topology, and game primitives |
 | [`mosaico_peer_link`](components/mosaico_peer_link) | ESP-NOW peer transport, contact-session negotiation (including application-decided pairing), and topology propagation |
 | [`mosaico_network`](components/mosaico_network) | High-level multi-device topology and application messaging service |
@@ -188,6 +189,7 @@ These examples use a Camera module in the left expansion slot through `mosaico_m
 | [`thermal_camera`](examples/thermal_camera) | Thermal module discovery, temperature display, and reconnection retries | One MLX90640 module with a valid EEPROM descriptor |
 | [`relay_control`](examples/relay_control) | Four-channel touch console, all-on/all-off toggle, and module discovery | One Relay module with a valid EEPROM descriptor in either slot |
 | [`matrix_rgb_led`](examples/matrix_rgb_led) | Eight looping 8 x 8 RGB animations with LCD preview, slot discovery, and hot-plug recovery | One Matrix LED module with a valid EEPROM descriptor in either slot |
+| [`servo_bus_dial`](examples/servo_bus_dial) | Touch dial with release-to-move control and encoder feedback | Right Motion Control module, HD-1910-C001 on SERVO1 |
 | [`education_kit_demo`](examples/education_kit_demo) | Education Kit Hub with automatic slot detection, module controls, and an EEPROM PROGRAM page for writing and verifying a selected slot. | Any supported education module in either slot (Touch Expansion is left-slot only) |
 | [`module_slot_scan`](examples/module_slot_scan) | Split-screen slot monitor with left-slot camera preview, Interaction controls, and names for other identified modules | Modules to insert or remove from the two slots |
 | [`module_eeprom_programmer`](examples/module_eeprom_programmer) | Touchscreen selection, writing, and read-back verification of AT24C02 module descriptors | One module at a time; manufacturing/provisioning tool |

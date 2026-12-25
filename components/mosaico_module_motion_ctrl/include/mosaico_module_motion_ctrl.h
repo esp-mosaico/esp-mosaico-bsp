@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_err.h"
 #include "mosaico_module_mgr.h"
@@ -97,6 +98,21 @@ esp_err_t mosaico_motion_ctrl_servo_set_pulse_us(mosaico_motion_ctrl_handle_t ha
 esp_err_t mosaico_motion_ctrl_servo_set_angle(mosaico_motion_ctrl_handle_t handle,
                                               uint8_t servo_index,
                                               float angle_deg);
+
+/**
+ * @brief Resolve a servo header excluded from servo_enable_mask at open.
+ *
+ * servo_index is zero-based (0 = SERVO1). The handle owns the whole slot.
+ * The application owns any alternate peripheral attached to this GPIO, must
+ * serialize access to it and must detach it before closing the handle.
+ * This query does not reserve a peripheral or change the pin configuration.
+ *
+ * @return ESP_ERR_INVALID_STATE for a PWM channel, even with duty set to zero.
+ *         ESP_ERR_INVALID_ARG for a null argument or out-of-range index.
+ *         On failure, out_gpio is unchanged.
+ */
+esp_err_t mosaico_motion_ctrl_get_servo_gpio(mosaico_motion_ctrl_handle_t handle,
+                                            uint8_t servo_index, gpio_num_t *out_gpio);
 
 /** @brief Query the slot owned by this handle. */
 esp_err_t mosaico_motion_ctrl_get_slot(mosaico_motion_ctrl_handle_t handle,
