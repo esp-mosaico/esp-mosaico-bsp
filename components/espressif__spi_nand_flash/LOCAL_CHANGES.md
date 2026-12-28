@@ -4,7 +4,7 @@ Baseline: `espressif/spi_nand_flash` **1.5.1**, commit `7946a76258622b0bf5d3fa7a
 This is a modified local copy; the manifest version denotes the upstream baseline. Original licenses are retained.
 
 - Verify QE bit readback in `enable_quad_io_mode()` after updating `REG_CONFIG`.
-- Opt-in, per-device polling for page-load and READY commands (`spi_nand_transfer.h`, appended `poll_short_commands` defaulting to `false`); skip the initial timer sleep for short (`<= 1000 us`) waits and latch `OIP` with a 20 us delay after `CMD_PROGRAM_EXECUTE`, while keeping upstream 1.5.1 fixed 400 ms hang bounds and pre-STATUS sampling.
+- Opt-in, per-device polling for page-load and READY commands (`spi_nand_transfer.h`, appended `poll_short_commands` defaulting to `false`); skip the initial timer sleep for short (`<= 1000 us`) waits and latch `OIP` with a 20 us delay after `CMD_PROGRAM_EXECUTE`, while keeping upstream 1.5.1 fixed 400 ms hang bounds and pre-STATUS sampling. Periodically yield for 150 us every 50 ms during polled waits (overlapping NAND `tRD`) so long bursts never starve IDLE tasks or trigger Task WDT.
 - Fast-path full-device `ESP_BLOCKDEV_CMD_MARK_DELETED` to `dhara_map_clear()` + `dhara_map_sync()` via internal `nand_wl_clear_map()`.
 - Remove forced GC after logical erase; retain TRIM, erased reads as FF, and Dhara automatic GC.
 - Add 2-bit-per-block RAM bad-block table (BBT) to avoid repeated spare-area OOB reads on `is_bad` queries; update entries on `mark_bad` and free on deinit.

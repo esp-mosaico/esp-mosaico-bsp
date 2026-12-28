@@ -43,6 +43,9 @@ TEST_CASE("P0 block-device address boundaries and arguments", "[nand][storage][p
     esp_blockdev_handle_t device = NULL;
     TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &device));
     TEST_ASSERT_NOT_NULL(device);
+    esp_blockdev_cmd_arg_nand_flash_info_t flash = {0};
+    TEST_ESP_OK(device->ops->ioctl(device, ESP_BLOCKDEV_CMD_GET_NAND_FLASH_INFO, &flash));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bsp_nand_flash_get_info(NULL));
     uint8_t *buffer = malloc(device->geometry.read_size);
     TEST_ASSERT_NOT_NULL(buffer);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, device->ops->read(device, NULL, device->geometry.read_size, 0, device->geometry.read_size));
@@ -50,7 +53,17 @@ TEST_CASE("P0 block-device address boundaries and arguments", "[nand][storage][p
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, device->ops->read(device, buffer, device->geometry.read_size, device->geometry.disk_size, device->geometry.read_size));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, device->ops->write(device, NULL, 0, device->geometry.write_size));
     free(buffer);
+    buffer = NULL;
     TEST_ESP_OK(device->ops->release(device));
+    device = NULL;
+
+    /* Mount failure also releases the block device before the caller can query it. */
+    nand_device_info_t info = {0};
+    TEST_ESP_OK(bsp_nand_flash_get_info(&info));
+    TEST_ASSERT_EQUAL_UINT8(flash.device_info.manufacturer_id, info.manufacturer_id);
+    TEST_ASSERT_EQUAL_UINT16(flash.device_info.device_id, info.device_id);
+    TEST_ASSERT_EQUAL_STRING(flash.device_info.chip_name, info.chip_name);
+
     mosaico_nand_storage_config_t invalid = MOSAICO_NAND_STORAGE_DEFAULT_CONFIG();
     invalid.base_path = "relative";
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, mosaico_nand_storage_mount(&invalid));
@@ -607,4 +620,126 @@ TEST_CASE("P1 large volume traversal first-write and throughput benchmark", "[na
     TEST_ESP_OK(mosaico_nand_storage_unmount());
     free(rw_buf);
     free(io_buf);
+}
+
+typedef struct {
+    TaskHandle_t parent;
+    const uint8_t *payload;
+    size_t payload_size;
+    int result;
+} prewarm_writer_ctx_t;
+
+static void prewarm_writer_task(void *arg)
+{
+    prewarm_writer_ctx_t *ctx = arg;
+    ctx->result = 0;
+    xTaskNotifyGive(ctx->parent);
+
+    if (mkdir(TEST_PATH "/pw_dir", 0755) != 0) {
+        ctx->result = -1;
+        goto done;
+    }
+    FILE *f = fopen(TEST_PATH "/pw_dir/out.tmp", "wb");
+    if (!f) {
+        ctx->result = -2;
+        goto done;
+    }
+    if (fwrite(ctx->payload, 1, ctx->payload_size, f) != ctx->payload_size) {
+        ctx->result = -3;
+    }
+    if (fflush(f) != 0 && !ctx->result) ctx->result = -4;
+    if (fsync(fileno(f)) != 0 && !ctx->result) ctx->result = -5;
+    if (fclose(f) != 0 && !ctx->result) ctx->result = -6;
+    if (!ctx->result && rename(TEST_PATH "/pw_dir/out.tmp", TEST_PATH "/pw_dir/out.bin") != 0) {
+        ctx->result = -7;
+    }
+done:
+    xTaskNotifyGive(ctx->parent);
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("P1 background lookahead prewarm concurrency and cancel", "[nand][storage][p1][auto][destructive]")
+{
+    format_storage();
+
+    const size_t io_size = 16U * 1024U;
+    uint8_t *io_buf = heap_caps_malloc(io_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!io_buf) {
+        io_buf = malloc(io_size);
+    }
+    TEST_ASSERT_NOT_NULL(io_buf);
+    nand_test_fill_random(io_buf, io_size, 0x91A2B3C4U);
+
+    static const char meta_text[] = "{\"version\":1,\"status\":\"ok\"}";
+    FILE *mf = fopen(TEST_PATH "/meta.json", "wb");
+    TEST_ASSERT_NOT_NULL(mf);
+    write_all(mf, meta_text, sizeof(meta_text) - 1U);
+    TEST_ASSERT_EQUAL(0, fclose(mf));
+
+    /* Populate ~2 MiB across multiple files so cold mount runs non-trivial prewarm. */
+    for (unsigned i = 0; i < 16U; ++i) {
+        char path[48];
+        snprintf(path, sizeof(path), TEST_PATH "/blob_%02u.bin", i);
+        FILE *f = fopen(path, "wb");
+        TEST_ASSERT_NOT_NULL(f);
+        for (unsigned k = 0; k < 8U; ++k) {
+            write_all(f, io_buf, io_size);
+        }
+        TEST_ASSERT_EQUAL(0, fclose(f));
+    }
+    TEST_ESP_OK(mosaico_nand_storage_unmount());
+
+    /* Cold mount: immediately start concurrent write while foreground keeps calling stat/read. */
+    TEST_ESP_OK(mosaico_nand_storage_mount(NULL));
+    prewarm_writer_ctx_t wctx = {
+        .parent = xTaskGetCurrentTaskHandle(),
+        .payload = io_buf,
+        .payload_size = io_size,
+        .result = 0,
+    };
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(prewarm_writer_task, "pw_writer", 4096, &wctx, 5, NULL));
+    TEST_ASSERT_EQUAL(1, ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000)));
+
+    int64_t max_stat_us = 0;
+    char read_buf[sizeof(meta_text)] = {0};
+    bool done = false;
+    while (!done) {
+        struct stat st = {0};
+        int64_t t0 = esp_timer_get_time();
+        TEST_ASSERT_EQUAL(0, stat(TEST_PATH "/meta.json", &st));
+        int64_t dt = esp_timer_get_time() - t0;
+        if (dt > max_stat_us) max_stat_us = dt;
+        TEST_ASSERT_EQUAL_UINT32((uint32_t)(sizeof(meta_text) - 1U), (uint32_t)st.st_size);
+
+        FILE *rf = fopen(TEST_PATH "/meta.json", "rb");
+        TEST_ASSERT_NOT_NULL(rf);
+        read_all(rf, read_buf, sizeof(meta_text) - 1U);
+        TEST_ASSERT_EQUAL(0, fclose(rf));
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(meta_text, read_buf, sizeof(meta_text) - 1U);
+
+        done = (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20)) > 0);
+    }
+    TEST_ASSERT_EQUAL(0, wctx.result);
+    /* Foreground stat() must remain responsive without waiting for full volume scan. */
+    TEST_ASSERT_TRUE(max_stat_us < 200000LL);
+
+    struct stat out_st = {0};
+    TEST_ASSERT_EQUAL(0, stat(TEST_PATH "/pw_dir/out.bin", &out_st));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)io_size, (uint32_t)out_st.st_size);
+    TEST_ESP_OK(mosaico_nand_storage_unmount());
+
+    /* Rapid mid-prewarm cancel cycles must never deadlock or leak memory. */
+    size_t heap_before = esp_get_free_internal_heap_size();
+    for (unsigned i = 0; i < 5U; ++i) {
+        TEST_ESP_OK(mosaico_nand_storage_mount(NULL));
+        vTaskDelay(pdMS_TO_TICKS(25));
+        TEST_ESP_OK(mosaico_nand_storage_unmount());
+    }
+    /* Let IDLE reclaim deleted prewarm task TCB/stack before checking heap delta. */
+    vTaskDelay(pdMS_TO_TICKS(50));
+    size_t heap_after = esp_get_free_internal_heap_size();
+    TEST_ASSERT_TRUE(heap_after + 512U >= heap_before);
+
+    free(io_buf);
+    io_buf = NULL;
 }

@@ -118,10 +118,12 @@ struct dhara_journal {
     dhara_page_t            recover_meta;
 
     /* Optional 4-way set-associative cache of checkpoint pages (injected by caller). */
+#define DHARA_META_CACHE_PLRU_MAX_SETS 64U
     dhara_page_t            *meta_cache_tags;
     uint8_t                 *meta_cache_pages;
     uint32_t                meta_cache_sets;
     uint32_t                meta_cache_clock;
+    uint8_t                 meta_cache_plru[DHARA_META_CACHE_PLRU_MAX_SETS];
 };
 
 /* Initialize a journal. You must supply a pointer to a NAND chip

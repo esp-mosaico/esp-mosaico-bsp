@@ -18,3 +18,9 @@ void storage_blockdev_clear_error(void);
 esp_err_t storage_blockdev_media_error(void);
 /* Changes before every attempted mutation, including external VFS writes. */
 uint32_t storage_blockdev_generation(void);
+
+/* Read-only non-polluting read for background pre-warm: serves cache hits without
+ * evicting hot entries on miss, suppresses ECC block refresh under s->lock, and
+ * does not latch global s_read_error. */
+esp_err_t storage_blockdev_read_bg_ro(esp_blockdev_handle_t dev, uint8_t *dst,
+                                      size_t capacity, uint64_t address, size_t size);

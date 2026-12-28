@@ -674,10 +674,13 @@ TEST_CASE("P0 init waits for busy NAND and recovers via soft reset or page read"
     TEST_ASSERT_NULL(s_device);
     TEST_ASSERT_EQUAL_UINT32(1U, s_fault.reset_count);
     TEST_ASSERT_EQUAL_UINT32(1U, s_fault.read_page_count);
+    nand_device_info_t info = {0};
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, bsp_nand_flash_get_info(&info));
 
     s_fault.force_status_busy = false;
     s_fault.active = false;
     TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &s_device));
     TEST_ASSERT_NOT_NULL(s_device);
+    TEST_ESP_OK(bsp_nand_flash_get_info(&info));
     nand_copy_fault_cleanup();
 }

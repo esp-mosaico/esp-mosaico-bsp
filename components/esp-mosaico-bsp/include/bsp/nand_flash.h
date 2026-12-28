@@ -55,6 +55,11 @@ esp_err_t bsp_nand_flash_init(const bsp_nand_flash_config_t *config,
  * Stop all IO before release; deinit rejects a live block-device owner. */
 esp_err_t bsp_nand_flash_init_blockdev(const bsp_nand_flash_config_t *config,
                                     esp_blockdev_handle_t *out_handle);
+/** Copy the cached NAND identification without accessing the device.
+ * The snapshot survives block-device release, including after a failed mount.
+ * Returns ESP_ERR_INVALID_STATE until identification succeeds or after a failed
+ * device initialization, and ESP_ERR_NOT_SUPPORTED when BDL is disabled. */
+esp_err_t bsp_nand_flash_get_info(nand_device_info_t *info);
 /** Release legacy resources; release an owned block device through its ops. */
 esp_err_t bsp_nand_flash_deinit(void);
 spi_nand_flash_device_t *bsp_nand_flash_get_handle(void);

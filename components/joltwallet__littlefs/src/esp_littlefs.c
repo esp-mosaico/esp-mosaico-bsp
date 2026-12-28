@@ -158,6 +158,8 @@ static int vfs_littlefs_fcntl(void* ctx, int fd, int cmd, int arg);
 
 static int sem_take(esp_littlefs_t *efs);
 static int sem_give(esp_littlefs_t *efs);
+static inline void esp_littlefs_before_write(esp_littlefs_t *efs);
+static inline void esp_littlefs_mark_write(esp_littlefs_t *efs);
 static esp_err_t format_from_efs(esp_littlefs_t *efs);
 static void get_total_and_used_bytes(esp_littlefs_t *efs, size_t *total_bytes, size_t *used_bytes);
 
@@ -231,9 +233,13 @@ esp_err_t format_from_efs(esp_littlefs_t *efs)
     /* Unmount if mounted */
     if(efs->cache_size > 0){
         int res;
+        esp_littlefs_before_write(efs);
         ESP_LOGV(ESP_LITTLEFS_TAG, "Partition was mounted. Unmounting...");
         was_mounted = true;
+        sem_take(efs);
+        esp_littlefs_mark_write(efs);
         res = lfs_unmount(efs->fs);
+        sem_give(efs);
         if(res != LFS_ERR_OK){
             ESP_LOGE(ESP_LITTLEFS_TAG, "Failed to unmount.");
             return ESP_FAIL;
@@ -407,6 +413,114 @@ esp_err_t esp_littlefs_blockdev_info(esp_blockdev_handle_t blockdev, size_t *tot
     if (err != ESP_OK) return err;
     get_total_and_used_bytes(_efs[index], total_bytes, used_bytes);
 
+    return ESP_OK;
+}
+
+esp_err_t esp_littlefs_blockdev_set_pre_write_cb(esp_blockdev_handle_t blockdev,
+                                                 esp_littlefs_pre_write_cb_t cb,
+                                                 void *ctx)
+{
+    int index;
+    esp_err_t err = esp_littlefs_by_blockdev(blockdev, &index);
+    if (err != ESP_OK) return err;
+
+    esp_littlefs_t *efs = _efs[index];
+    /* Clear first and drain any in-flight invocations before replacing/freeing ctx. */
+    portENTER_CRITICAL(&efs->pre_write_mux);
+    efs->pre_write_cb = NULL;
+    portEXIT_CRITICAL(&efs->pre_write_mux);
+
+    for (;;) {
+        portENTER_CRITICAL(&efs->pre_write_mux);
+        if (efs->pre_write_in_flight == 0U) {
+            efs->pre_write_ctx = cb ? ctx : NULL;
+            efs->pre_write_cb = cb;
+            portEXIT_CRITICAL(&efs->pre_write_mux);
+            return ESP_OK;
+        }
+        portEXIT_CRITICAL(&efs->pre_write_mux);
+        vTaskDelay(1);
+    }
+}
+
+esp_err_t esp_littlefs_blockdev_get_alloc_state(esp_blockdev_handle_t blockdev,
+                                                uint32_t *write_gen,
+                                                uint32_t *lookahead_start,
+                                                uint32_t *block_size,
+                                                uint32_t *block_count,
+                                                size_t *lookahead_bytes)
+{
+    if (!write_gen || !lookahead_start || !block_size || !block_count || !lookahead_bytes) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    int index;
+    esp_err_t err = esp_littlefs_by_blockdev(blockdev, &index);
+    if (err != ESP_OK) return err;
+
+    esp_littlefs_t *efs = _efs[index];
+    sem_take(efs);
+    if (efs->cache_size == 0 || !efs->fs || !efs->fs->lookahead.buffer ||
+        efs->fs->lookahead.size != 0 || efs->fs->lookahead.next != 0) {
+        sem_give(efs);
+        return ESP_ERR_INVALID_STATE;
+    }
+    *write_gen = efs->write_gen;
+    *lookahead_start = efs->fs->lookahead.start;
+    *block_size = efs->cfg.block_size;
+    *block_count = efs->fs->block_count;
+    *lookahead_bytes = efs->cfg.lookahead_size;
+    sem_give(efs);
+    return ESP_OK;
+}
+
+esp_err_t esp_littlefs_blockdev_inject_lookahead(esp_blockdev_handle_t blockdev,
+                                                 uint32_t expected_write_gen,
+                                                 uint32_t expected_start,
+                                                 const uint8_t *bitmap,
+                                                 size_t bitmap_bytes,
+                                                 bool *injected)
+{
+    if (!bitmap || !injected) return ESP_ERR_INVALID_ARG;
+    *injected = false;
+
+    int index;
+    esp_err_t err = esp_littlefs_by_blockdev(blockdev, &index);
+    if (err != ESP_OK) return err;
+
+    esp_littlefs_t *efs = _efs[index];
+    sem_take(efs);
+    if (efs->cache_size == 0 || !efs->fs) {
+        sem_give(efs);
+        return ESP_ERR_INVALID_STATE;
+    }
+    lfs_t *fs = efs->fs;
+    bool safe = (efs->write_gen == expected_write_gen) &&
+                (fs->lookahead.size == 0) &&
+                (fs->lookahead.next == 0) &&
+                (fs->lookahead.start == expected_start) &&
+                (bitmap_bytes == efs->cfg.lookahead_size) &&
+                (fs->lookahead.buffer != NULL) &&
+                (fs->gdelta.tag == 0 && fs->gdelta.pair[0] == 0 && fs->gdelta.pair[1] == 0);
+    if (safe) {
+        for (struct lfs_mlist *m = fs->mlist; m != NULL; m = m->next) {
+            if (m->type == LFS_TYPE_REG) {
+                const lfs_file_t *f = (const lfs_file_t *)m;
+                if (f->flags & (LFS_F_DIRTY | LFS_F_DUSTY | LFS_F_WRITING)) {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (safe) {
+        const lfs_block_t max_bits = (lfs_block_t)(8U * bitmap_bytes);
+        memcpy(fs->lookahead.buffer, bitmap, bitmap_bytes);
+        fs->lookahead.next = 0;
+        fs->lookahead.size = (max_bits < fs->block_count) ? max_bits : fs->block_count;
+        fs->lookahead.ckpoint = fs->block_count;
+        *injected = true;
+    }
+    sem_give(efs);
     return ESP_OK;
 }
 #endif
@@ -1207,6 +1321,7 @@ static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_h
 
     (*efs)->bdl_handle = blockdev;
     (*efs)->bdl_logical_block_mode = logical;
+    (*efs)->pre_write_mux = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
 
     const esp_blockdev_geometry_t *g = &blockdev->geometry;
     if (g->read_size == 0 || g->disk_size == 0) {
@@ -1619,6 +1734,50 @@ static inline int sem_give(esp_littlefs_t *efs) {
     return xSemaphoreGiveRecursive(efs->lock);
 }
 
+static inline void esp_littlefs_before_write(esp_littlefs_t *efs)
+{
+#if ESP_LITTLEFS_HAS_BLOCKDEV
+    if (!efs->bdl_handle) {
+        return;
+    }
+    portENTER_CRITICAL(&efs->pre_write_mux);
+    esp_littlefs_pre_write_cb_t cb = efs->pre_write_cb;
+    portEXIT_CRITICAL(&efs->pre_write_mux);
+    if (!cb) {
+        return;
+    }
+    /* Never block if this task already owns efs->lock (e.g. re-entrant VFS helpers). */
+    if (xSemaphoreGetMutexHolder(efs->lock) == xTaskGetCurrentTaskHandle()) {
+        return;
+    }
+    portENTER_CRITICAL(&efs->pre_write_mux);
+    cb = efs->pre_write_cb;
+    void *ctx = efs->pre_write_ctx;
+    if (cb) {
+        efs->pre_write_in_flight++;
+    }
+    portEXIT_CRITICAL(&efs->pre_write_mux);
+    if (cb) {
+        cb(ctx);
+        portENTER_CRITICAL(&efs->pre_write_mux);
+        efs->pre_write_in_flight--;
+        portEXIT_CRITICAL(&efs->pre_write_mux);
+    }
+#else
+    (void)efs;
+#endif
+}
+
+/* Must be called while holding efs->lock to invalidate any concurrent lookahead snapshot. */
+static inline void esp_littlefs_mark_write(esp_littlefs_t *efs)
+{
+#if ESP_LITTLEFS_HAS_BLOCKDEV
+    efs->write_gen++;
+#else
+    (void)efs;
+#endif
+}
+
 
 /* We are using a double allocation system here, which an array and a linked list.
    The array contains the pointer to the file descriptor (the index in the array is what's returned to the user).
@@ -1879,8 +2038,15 @@ static int vfs_littlefs_open(void* ctx, const char * path, int flags, int mode) 
         return LFS_ERR_INVAL;
     }
 
+    if (lfs_flags != LFS_O_RDONLY) {
+        esp_littlefs_before_write(efs);
+    }
+
     /* Get a FD */
     sem_take(efs);
+    if (lfs_flags != LFS_O_RDONLY) {
+        esp_littlefs_mark_write(efs);
+    }
 
 #if CONFIG_LITTLEFS_OPEN_DIR
     /* Check if it is a file with same path */
@@ -1911,9 +2077,11 @@ static int vfs_littlefs_open(void* ctx, const char * path, int flags, int mode) 
     }
 
 #if CONFIG_LITTLEFS_SPIFFS_COMPAT
-    /* Create all parent directories (if necessary) */
-    ESP_LOGV(ESP_LITTLEFS_TAG, "LITTLEFS_SPIFFS_COMPAT attempting to create all directories for %s", path);
-    mkdirs(efs, path);
+    /* Create all parent directories (if necessary) for writable opens */
+    if (lfs_flags != LFS_O_RDONLY) {
+        ESP_LOGV(ESP_LITTLEFS_TAG, "LITTLEFS_SPIFFS_COMPAT attempting to create all directories for %s", path);
+        mkdirs(efs, path);
+    }
 #endif  // CONFIG_LITTLEFS_SPIFFS_COMPAT
 
 #ifndef CONFIG_LITTLEFS_MALLOC_STRATEGY_DISABLE
@@ -1994,7 +2162,9 @@ static ssize_t vfs_littlefs_write(void* ctx, int fd, const void * data, size_t s
     ssize_t res;
     vfs_littlefs_file_t *file = NULL;
 
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     file = esp_littlefs_get_file(efs, fd);
     if(file == NULL) {
         sem_give(efs);
@@ -2062,7 +2232,9 @@ static ssize_t vfs_littlefs_pwrite(void *ctx, int fd, const void *src, size_t si
     ssize_t res, save_res;
     vfs_littlefs_file_t *file = NULL;
 
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     file = esp_littlefs_get_file(efs, fd);
     if(file == NULL) {
         sem_give(efs);
@@ -2187,6 +2359,9 @@ static int vfs_littlefs_close(void* ctx, int fd) {
 #if CONFIG_LITTLEFS_OPEN_DIR
     if ((file->file.flags & O_DIRECTORY) == 0) {
 #endif
+    if (file->file.flags & (LFS_O_WRONLY | LFS_F_DIRTY | LFS_F_WRITING)) {
+        esp_littlefs_mark_write(efs);
+    }
 #if CONFIG_LITTLEFS_USE_MTIME
     file->lfs_attr_time_buffer = esp_littlefs_get_updated_time(efs, file, NULL);
 #endif
@@ -2266,8 +2441,9 @@ static int vfs_littlefs_fsync(void* ctx, int fd)
     ssize_t res;
     vfs_littlefs_file_t *file = NULL;
 
-
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     file = esp_littlefs_get_file(efs, fd);
     if(file == NULL) {
         sem_give(efs);
@@ -2383,7 +2559,9 @@ static int vfs_littlefs_unlink(void* ctx, const char *path) {
     struct lfs_info info;
     int res;
 
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     res = lfs_stat(efs->fs, path, &info);
     if (res < 0) {
         errno = lfs_errno_remap(res);
@@ -2431,7 +2609,9 @@ static int vfs_littlefs_rename(void* ctx, const char *src, const char *dst) {
     esp_littlefs_t * efs = (esp_littlefs_t *)ctx;
     int res;
 
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
 
     if(esp_littlefs_get_fd_by_name(efs, src) >= 0){
         sem_give(efs);
@@ -2636,7 +2816,9 @@ static int vfs_littlefs_mkdir(void* ctx, const char* name, mode_t mode) {
     int res;
     ESP_LOGV(ESP_LITTLEFS_TAG, "mkdir \"%s\"", name);
 
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     res = lfs_mkdir(efs->fs, name);
     sem_give(efs);
     if (res < 0) {
@@ -2654,7 +2836,9 @@ static int vfs_littlefs_rmdir(void* ctx, const char* name) {
     int res;
 
     /* Error Checking */
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     res = lfs_stat(efs->fs, name, &info);
     if (res < 0) {
         errno = lfs_errno_remap(res);
@@ -2729,7 +2913,9 @@ static int vfs_littlefs_ftruncate(void *ctx, int fd, off_t size)
     ssize_t res;
     vfs_littlefs_file_t *file = NULL;
 
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     file = esp_littlefs_get_file(efs, fd);
     if(file == NULL) {
         sem_give(efs);
@@ -2838,7 +3024,9 @@ static int vfs_littlefs_utime(void *ctx, const char *path, const struct utimbuf 
 
     assert(path);
 
+    esp_littlefs_before_write(efs);
     sem_take(efs);
+    esp_littlefs_mark_write(efs);
     if (times) {
         t = times->modtime;
     } else {

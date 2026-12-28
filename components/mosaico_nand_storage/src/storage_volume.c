@@ -5,6 +5,7 @@
 #include "storage_volume.h"
 #include "esp_log.h"
 #include "esp_nand_blockdev.h"
+#include <inttypes.h>
 #include <limits.h>
 
 /* NAND parts guarantee at least 98% valid blocks over their life. */
@@ -17,14 +18,29 @@
 
 static const char *TAG = "mosaico_nand_storage";
 
+typedef struct {
+    esp_blockdev_handle_t source;
+    bool out_of_bounds;
+    uint32_t oob_block;
+    uint64_t oob_address;
+} probe_context_t;
+
 static int probe_read(const struct lfs_config *config, lfs_block_t block,
                       lfs_off_t offset, void *buffer, lfs_size_t size)
 {
-    esp_blockdev_handle_t source = config->context;
+    probe_context_t *probe = config->context;
+    esp_blockdev_handle_t source = probe->source;
     const uint64_t address = (uint64_t)block * config->block_size + offset;
     if (offset > config->block_size || size > config->block_size - offset ||
-        address > source->geometry.disk_size || size > source->geometry.disk_size - address)
+        address > source->geometry.disk_size || size > source->geometry.disk_size - address) {
+        /* Latch the first out-of-bounds read so mount failure reports geometry shrink explicitly. */
+        if (!probe->out_of_bounds) {
+            probe->out_of_bounds = true;
+            probe->oob_block = (uint32_t)block;
+            probe->oob_address = address;
+        }
         return LFS_ERR_IO;
+    }
     return source->ops->read(source, buffer, size, address, size) == ESP_OK ? 0 : LFS_ERR_IO;
 }
 static int probe_write(const struct lfs_config *config, lfs_block_t block,
@@ -53,8 +69,9 @@ esp_err_t storage_volume_size(esp_blockdev_handle_t source, uint64_t *bytes)
         source->geometry.write_size != page || source->geometry.erase_size != page ||
         !source->geometry.disk_size || source->geometry.disk_size % page)
         return ESP_ERR_INVALID_ARG;
+    probe_context_t probe = {.source = source};
     const struct lfs_config config = {
-        .context = source, .read = probe_read, .prog = probe_write,
+        .context = &probe, .read = probe_read, .prog = probe_write,
         .erase = probe_erase, .sync = probe_sync,
         .read_size = page, .prog_size = page, .block_size = page,
         .block_count = 0, /* Read the original size from the superblock. */
@@ -66,6 +83,14 @@ esp_err_t storage_volume_size(esp_blockdev_handle_t source, uint64_t *bytes)
     int result = lfs_mount(&fs, &config);
     if (result) {
         source->device_flags.read_only = prev_ro;
+        if (probe.out_of_bounds) {
+            ESP_LOGE(TAG, "NAND volume probe out of bounds: block=%" PRIu32 " addr=%llu available=%llu (lfs_err=%d)",
+                     probe.oob_block, (unsigned long long)probe.oob_address,
+                     (unsigned long long)source->geometry.disk_size, result);
+            return ESP_ERR_INVALID_SIZE;
+        }
+        ESP_LOGE(TAG, "NAND volume probe mount failed: lfs_err=%d available=%llu",
+                 result, (unsigned long long)source->geometry.disk_size);
         return result == LFS_ERR_NOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
     }
     struct lfs_fsinfo info;

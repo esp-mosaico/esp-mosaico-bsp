@@ -260,6 +260,7 @@ static int trace_path(struct dhara_map *m, dhara_sector_t target,
     uint8_t meta[DHARA_META_SIZE];
     int depth = 0;
     dhara_page_t p = dhara_journal_root(&m->journal);
+    dhara_page_t last_cached = DHARA_PAGE_NONE;
 
     if (new_meta) {
         meta_set_id(new_meta, target);
@@ -319,6 +320,12 @@ resume:
             goto not_found;
         }
 
+        /* Every node reachable from journal.root is the active mapping for its sector. */
+        if (p != last_cached) {
+            l2p_set(m, id, p);
+            last_cached = p;
+        }
+
         if ((target ^ id) & d_bit(depth)) {
             if (new_meta) {
                 meta_set_alt(new_meta, depth, p);
@@ -330,14 +337,17 @@ resume:
                 goto not_found;
             }
 
-            if (dhara_journal_read_meta(&m->journal, p,
-                                        meta, err) < 0) {
+            /* At the final radix level the loop terminates immediately, so meta is unused. */
+            if (depth + 1 < DHARA_RADIX_DEPTH) {
+                if (dhara_journal_read_meta(&m->journal, p,
+                                            meta, err) < 0) {
 #if CONFIG_DHARA_MAP_PATH_CACHE
-                if (!new_meta) {
-                    m->prev_target = DHARA_SECTOR_NONE;
-                }
+                    if (!new_meta) {
+                        m->prev_target = DHARA_SECTOR_NONE;
+                    }
 #endif /* CONFIG_DHARA_MAP_PATH_CACHE */
-                return -1;
+                    return -1;
+                }
             }
         } else {
             if (new_meta) {

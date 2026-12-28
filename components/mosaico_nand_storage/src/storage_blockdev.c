@@ -124,6 +124,43 @@ static esp_err_t read_pages(esp_blockdev_handle_t dev, uint8_t *dst, size_t capa
     xSemaphoreGive(s->lock);
     return err;
 }
+esp_err_t storage_blockdev_read_bg_ro(esp_blockdev_handle_t dev, uint8_t *dst,
+                                      size_t capacity, uint64_t address, size_t size) {
+    if (!dev || !dev->ops || dev->ops->read != read_pages || !dev->ctx) return ESP_ERR_INVALID_ARG;
+    storage_blockdev_t *s = dev->ctx;
+    if (!dst || capacity < size || !valid_range(dev, address, size)) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s->lock, portMAX_DELAY);
+    esp_err_t err = ESP_OK;
+    for (size_t offset = 0; offset < size; offset += s->page_size) {
+        const uint64_t page_addr = address + offset;
+        size_t hit = s->count;
+        if (s->count) {
+            const size_t base = cache_set_index(page_addr / s->page_size, s->sets) * s->ways;
+            for (size_t w = 0; w < s->ways; ++w) {
+                const size_t slot = base + w;
+                if (s->entries[slot].age && s->entries[slot].address == page_addr) {
+                    hit = slot;
+                    break;
+                }
+            }
+        }
+        if (hit < s->count) {
+            memcpy(dst + offset, s->data + hit * s->page_size, s->page_size);
+            continue;
+        }
+        /* Read directly into caller buffer without polluting the hot read cache or
+         * toggling shared dev->device_flags.read_only; s->lock serializes s->source. */
+        const uint8_t prev_ro = s->source->device_flags.read_only;
+        s->source->device_flags.read_only = 1;
+        err = s->source->ops->read(s->source, dst + offset, s->page_size, page_addr, s->page_size);
+        s->source->device_flags.read_only = prev_ro;
+        if (err != ESP_OK) {
+            break;
+        }
+    }
+    xSemaphoreGive(s->lock);
+    return err;
+}
 /* Write-through only. Invalidate the affected pages BEFORE forwarding. Errors
  * and sync drop all cached pages so verification after persistence
  * starts with fresh media reads. No write result is inserted into this cache. */

@@ -176,6 +176,34 @@ static void clear_recovery(struct dhara_journal *j)
 }
 
 #define META_CACHE_WAYS 4U
+#define META_CACHE_PLRU_MAX_SETS DHARA_META_CACHE_PLRU_MAX_SETS
+
+/* 3-bit tree pseudo-LRU per 4-way set: bit0 selects half, bit1/bit2 select way within half. */
+static inline void meta_cache_plru_touch(struct dhara_journal *j, uint32_t set, uint32_t way)
+{
+    if (set >= META_CACHE_PLRU_MAX_SETS) {
+        return;
+    }
+    uint8_t p = j->meta_cache_plru[set];
+    if (way < 2U) {
+        p |= 1U;
+        p = (way == 0U) ? (uint8_t)(p | 2U) : (uint8_t)(p & ~2U);
+    } else {
+        p &= (uint8_t)~1U;
+        p = (way == 2U) ? (uint8_t)(p | 4U) : (uint8_t)(p & ~4U);
+    }
+    j->meta_cache_plru[set] = p;
+}
+
+static inline uint32_t meta_cache_plru_victim(struct dhara_journal *j, uint32_t set)
+{
+    if (set >= META_CACHE_PLRU_MAX_SETS) {
+        return j->meta_cache_clock++ & (META_CACHE_WAYS - 1U);
+    }
+    const uint8_t p = j->meta_cache_plru[set];
+    const uint32_t half = p & 1U;
+    return (half << 1) | ((p >> (1U + half)) & 1U);
+}
 
 static void meta_cache_invalidate_all(struct dhara_journal *j)
 {
@@ -190,6 +218,9 @@ static void meta_cache_invalidate_all(struct dhara_journal *j)
         j->meta_cache_tags[i] = DHARA_PAGE_NONE;
     }
     j->meta_cache_clock = 0;
+    const uint32_t plru_sets = j->meta_cache_sets < META_CACHE_PLRU_MAX_SETS
+            ? j->meta_cache_sets : META_CACHE_PLRU_MAX_SETS;
+    memset(j->meta_cache_plru, 0, plru_sets);
 }
 
 static inline uint32_t meta_cache_set_index(const struct dhara_journal *j,
@@ -232,30 +263,33 @@ static void meta_cache_insert(struct dhara_journal *j, dhara_page_t cp,
     }
 
     const size_t page_bytes = 1U << j->nand->log2_page_size;
-    const uint32_t base = meta_cache_set_index(j, cp) * META_CACHE_WAYS;
-    uint32_t slot = base;
+    const uint32_t set = meta_cache_set_index(j, cp);
+    const uint32_t base = set * META_CACHE_WAYS;
+    uint32_t way = 0;
     uint32_t w;
     int found_empty = 0;
 
     for (w = 0; w < META_CACHE_WAYS; w++) {
         if (j->meta_cache_tags[base + w] == cp) {
-            slot = base + w;
+            way = w;
             found_empty = 1;
             break;
         }
         if (!found_empty && (j->meta_cache_tags[base + w] == DHARA_PAGE_NONE)) {
-            slot = base + w;
+            way = w;
             found_empty = 1;
         }
     }
 
     if (!found_empty) {
-        slot = base + (j->meta_cache_clock++ & (META_CACHE_WAYS - 1U));
+        way = meta_cache_plru_victim(j, set);
     }
 
+    const uint32_t slot = base + way;
     j->meta_cache_tags[slot] = DHARA_PAGE_NONE;
     memcpy(j->meta_cache_pages + ((size_t)slot * page_bytes), page_data, page_bytes);
     j->meta_cache_tags[slot] = cp;
+    meta_cache_plru_touch(j, set, way);
 }
 
 /* Set up an empty journal */
@@ -302,6 +336,7 @@ void dhara_journal_init(struct dhara_journal *j,
     j->meta_cache_pages = NULL;
     j->meta_cache_sets = 0;
     j->meta_cache_clock = 0;
+    memset(j->meta_cache_plru, 0, sizeof(j->meta_cache_plru));
 
     reset_journal(j);
 }
@@ -613,8 +648,9 @@ int dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p,
 
     if (j->meta_cache_sets && j->meta_cache_tags && j->meta_cache_pages) {
         const size_t page_bytes = 1U << j->nand->log2_page_size;
-        const uint32_t base = meta_cache_set_index(j, cp) * META_CACHE_WAYS;
-        uint32_t victim = base;
+        const uint32_t set = meta_cache_set_index(j, cp);
+        const uint32_t base = set * META_CACHE_WAYS;
+        uint32_t way = 0;
         uint32_t w;
         int found_empty = 0;
 
@@ -622,20 +658,22 @@ int dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p,
             const dhara_page_t tag = j->meta_cache_tags[base + w];
 
             if (tag == cp) {
+                meta_cache_plru_touch(j, set, w);
                 memcpy(buf, j->meta_cache_pages + ((size_t)(base + w) * page_bytes) + offset,
                        DHARA_META_SIZE);
                 return 0;
             }
             if (!found_empty && (tag == DHARA_PAGE_NONE)) {
-                victim = base + w;
+                way = w;
                 found_empty = 1;
             }
         }
 
         if (!found_empty) {
-            victim = base + (j->meta_cache_clock++ & (META_CACHE_WAYS - 1U));
+            way = meta_cache_plru_victim(j, set);
         }
 
+        const uint32_t victim = base + way;
         uint8_t *dst_page = j->meta_cache_pages + ((size_t)victim * page_bytes);
 
         j->meta_cache_tags[victim] = DHARA_PAGE_NONE;
@@ -643,6 +681,7 @@ int dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p,
             return -1;
         }
         j->meta_cache_tags[victim] = cp;
+        meta_cache_plru_touch(j, set, way);
         memcpy(buf, dst_page + offset, DHARA_META_SIZE);
         return 0;
     }
