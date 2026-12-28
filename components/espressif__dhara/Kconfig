@@ -25,11 +25,11 @@ menu "Dhara FTL Configuration"
 
     config DHARA_JOURNAL_META_CACHE_PAGES
         int "Checkpoint metapage cache slots in PSRAM (0 disables)"
-        range 0 1024
+        range 0 256
         default 64
         help
-            4-way set-associative cache of full Dhara checkpoint pages
-            allocated by the glue layer in PSRAM (128 KiB for 64 2KB pages).
-            Eliminates repeated 132-byte metadata reads during cold scans.
+            4-way set-associative Tree-PLRU cache of full Dhara checkpoint
+            pages allocated by the glue layer in PSRAM (128 KiB for 64 2KB
+            pages). Eliminates repeated 132-byte metadata reads during scans.
 
 endmenu
