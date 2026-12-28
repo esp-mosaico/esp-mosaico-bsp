@@ -6,6 +6,7 @@
 #include "bsp/esp_mosaico.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_nand_blockdev.h"
 #include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -23,6 +24,9 @@ static atomic_flag s_lifecycle = ATOMIC_FLAG_INIT;
 static esp_blockdev_handle_t s_blockdev;
 static esp_blockdev_ops_t s_blockdev_ops;
 static esp_err_t (*s_blockdev_release)(esp_blockdev_handle_t);
+static portMUX_TYPE s_info_lock = portMUX_INITIALIZER_UNLOCKED;
+static nand_device_info_t s_info;
+static bool s_info_valid;
 #endif
 
 static bool begin_lifecycle(void)
@@ -208,6 +212,18 @@ esp_err_t bsp_nand_flash_init_blockdev(const bsp_nand_flash_config_t *config,
         ret = spi_nand_flash_init_with_layers(&nand_config, &s_blockdev);
         if (ret != ESP_OK) (void)release_resources();
     }
+
+    /* A rejected second init must not invalidate the live device's snapshot. */
+    if (ret == ESP_OK || !s_blockdev) {
+        esp_blockdev_cmd_arg_nand_flash_info_t flash = {0};
+        const bool valid = ret == ESP_OK && s_blockdev && s_blockdev->ops && s_blockdev->ops->ioctl &&
+                           s_blockdev->ops->ioctl(s_blockdev, ESP_BLOCKDEV_CMD_GET_NAND_FLASH_INFO, &flash) == ESP_OK;
+        taskENTER_CRITICAL(&s_info_lock);
+        s_info = flash.device_info;
+        s_info_valid = valid;
+        taskEXIT_CRITICAL(&s_info_lock);
+    }
+
     if (ret == ESP_OK) {
         /* The board owns one NAND. Preserve the driver's context and operations,
          * adding a release hook so VFS ownership also covers the SPI resources. */
@@ -220,6 +236,22 @@ esp_err_t bsp_nand_flash_init_blockdev(const bsp_nand_flash_config_t *config,
     }
     end_lifecycle();
     return ret;
+#endif
+}
+
+esp_err_t bsp_nand_flash_get_info(nand_device_info_t *info)
+{
+    if (!info) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#ifdef CONFIG_NAND_FLASH_ENABLE_BDL
+    taskENTER_CRITICAL(&s_info_lock);
+    const bool valid = s_info_valid;
+    *info = s_info;
+    taskEXIT_CRITICAL(&s_info_lock);
+    return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
 #endif
 }
 

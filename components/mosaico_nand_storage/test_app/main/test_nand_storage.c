@@ -43,6 +43,9 @@ TEST_CASE("P0 block-device address boundaries and arguments", "[nand][storage][p
     esp_blockdev_handle_t device = NULL;
     TEST_ESP_OK(bsp_nand_flash_init_blockdev(NULL, &device));
     TEST_ASSERT_NOT_NULL(device);
+    esp_blockdev_cmd_arg_nand_flash_info_t flash = {0};
+    TEST_ESP_OK(device->ops->ioctl(device, ESP_BLOCKDEV_CMD_GET_NAND_FLASH_INFO, &flash));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bsp_nand_flash_get_info(NULL));
     uint8_t *buffer = malloc(device->geometry.read_size);
     TEST_ASSERT_NOT_NULL(buffer);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, device->ops->read(device, NULL, device->geometry.read_size, 0, device->geometry.read_size));
@@ -50,7 +53,17 @@ TEST_CASE("P0 block-device address boundaries and arguments", "[nand][storage][p
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, device->ops->read(device, buffer, device->geometry.read_size, device->geometry.disk_size, device->geometry.read_size));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, device->ops->write(device, NULL, 0, device->geometry.write_size));
     free(buffer);
+    buffer = NULL;
     TEST_ESP_OK(device->ops->release(device));
+    device = NULL;
+
+    /* Mount failure also releases the block device before the caller can query it. */
+    nand_device_info_t info = {0};
+    TEST_ESP_OK(bsp_nand_flash_get_info(&info));
+    TEST_ASSERT_EQUAL_UINT8(flash.device_info.manufacturer_id, info.manufacturer_id);
+    TEST_ASSERT_EQUAL_UINT16(flash.device_info.device_id, info.device_id);
+    TEST_ASSERT_EQUAL_STRING(flash.device_info.chip_name, info.chip_name);
+
     mosaico_nand_storage_config_t invalid = MOSAICO_NAND_STORAGE_DEFAULT_CONFIG();
     invalid.base_path = "relative";
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, mosaico_nand_storage_mount(&invalid));
