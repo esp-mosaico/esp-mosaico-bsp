@@ -290,6 +290,39 @@ esp_err_t esp_littlefs_sdmmc_info(sdmmc_card_t *sdcard, size_t *total_bytes, siz
  *          - ESP_ERR_INVALID_STATE   if not mounted
  */
 esp_err_t esp_littlefs_blockdev_info(esp_blockdev_handle_t blockdev, size_t *total_bytes, size_t *used_bytes);
+
+/**
+ * Callback invoked before mutating VFS operations acquire the volume lock.
+ */
+typedef void (*esp_littlefs_pre_write_cb_t)(void *ctx);
+
+/**
+ * Register or clear a pre-write hook invoked outside the volume lock on mutating VFS calls.
+ */
+esp_err_t esp_littlefs_blockdev_set_pre_write_cb(esp_blockdev_handle_t blockdev,
+                                                 esp_littlefs_pre_write_cb_t cb,
+                                                 void *ctx);
+
+/**
+ * Snapshot block allocator metadata needed to build a pre-warmed lookahead bitmap.
+ * Returns ESP_ERR_INVALID_STATE if unmounted or if the lookahead buffer is already populated.
+ */
+esp_err_t esp_littlefs_blockdev_get_alloc_state(esp_blockdev_handle_t blockdev,
+                                                uint32_t *write_gen,
+                                                uint32_t *lookahead_start,
+                                                uint32_t *block_size,
+                                                uint32_t *block_count,
+                                                size_t *lookahead_bytes);
+
+/**
+ * Atomically inject a pre-warmed lookahead bitmap if no mutations occurred since snapshot.
+ */
+esp_err_t esp_littlefs_blockdev_inject_lookahead(esp_blockdev_handle_t blockdev,
+                                                 uint32_t expected_write_gen,
+                                                 uint32_t expected_start,
+                                                 const uint8_t *bitmap,
+                                                 size_t bitmap_bytes,
+                                                 bool *injected);
 #endif
 
 #ifdef __cplusplus

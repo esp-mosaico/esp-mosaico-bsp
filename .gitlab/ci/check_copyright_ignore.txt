@@ -9,3 +9,4 @@ components/espressif__spi_nand_flash/src/nand_diag_api.c
 components/joltwallet__littlefs/src/littlefs/lfs.c
 components/joltwallet__littlefs/include/esp_littlefs.h
 components/joltwallet__littlefs/src/esp_littlefs.c
+components/joltwallet__littlefs/src/littlefs_api.h

@@ -79,6 +79,11 @@ typedef struct {
     /** When true, BDL \c erase_before_write is false: LittleFS \c block_size is derived from read/program sizes
      *  (not geometry \c erase_size). Physical erase alignment is not enforced in this path. */
     bool                   bdl_logical_block_mode;
+    portMUX_TYPE           pre_write_mux;
+    esp_littlefs_pre_write_cb_t pre_write_cb;
+    void                  *pre_write_ctx;
+    uint32_t               pre_write_in_flight;
+    uint32_t               write_gen;
 #endif
 
 #ifdef CONFIG_LITTLEFS_MMAP_PARTITION
