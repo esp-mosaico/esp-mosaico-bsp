@@ -4,15 +4,16 @@
  */
 #include "mosaico_nand_storage.h"
 #include "storage_blockdev.h"
+#include "storage_prewarm.h"
 #include "storage_volume.h"
 #include "esp_littlefs.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include <stdatomic.h>
-#include <string.h>
 
 typedef struct {
     esp_blockdev_handle_t blockdev;
+    storage_prewarm_t *prewarm;
     bool mounted;
     bool usage_valid;
     uint32_t usage_generation;
@@ -131,6 +132,12 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
     ctx->mounted = true;
     atomic_store(&s_recoverability, MOSAICO_NAND_STORAGE_FORMAT_NOT_NEEDED);
 
+    esp_err_t pw_err = storage_prewarm_start(ctx->blockdev, &ctx->prewarm);
+    if (pw_err != ESP_OK) {
+        ESP_LOGW(TAG, "NAND lookahead pre-warm start failed (%s); using on-demand scan",
+                 esp_err_to_name(pw_err));
+    }
+
     ESP_LOGI(TAG, "NAND LittleFS mounted read-write");
     return ESP_OK;
 }
@@ -154,6 +161,7 @@ esp_err_t mosaico_nand_storage_mount(const mosaico_nand_storage_config_t *config
 static esp_err_t unmount(nand_storage_context_t *ctx)
 {
     if (!ctx->mounted) return ESP_OK;
+    storage_prewarm_stop(&ctx->prewarm);
     esp_err_t err = esp_vfs_littlefs_unregister_blockdev(ctx->blockdev);
     if (err == ESP_OK) {
         ctx->mounted = false;
