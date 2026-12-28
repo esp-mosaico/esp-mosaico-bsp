@@ -92,6 +92,7 @@ struct spi_nand_flash_device_t {
      * runs at a time, otherwise waiters can steal wakeups. */
     esp_timer_handle_t wait_timer;
     SemaphoreHandle_t wait_sem;
+    int64_t last_poll_yield_us;
 #endif
 #ifdef CONFIG_IDF_TARGET_LINUX
     nand_mmap_emul_handle_t *emul_handle;

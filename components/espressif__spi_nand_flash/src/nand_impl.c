@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "spi_nand_oper.h"
 #include "nand.h"
 #include "nand_impl.h"
@@ -41,6 +42,10 @@
 /* Floor for poll spacing; each STATUS read already costs a full SPI transaction,
  * so tighter polling only adds bus traffic. */
 #define NAND_WAIT_POLL_MIN_US        5U
+/* Periodic blocking sleep during sustained poll_short_commands bursts so IDLE feeds TWDT
+ * while overlapping with NAND array read (tRD). */
+#define NAND_POLL_YIELD_INTERVAL_US  50000LL
+#define NAND_POLL_YIELD_SLEEP_US     150U
 
 /* spi_nand_oper.c bounces non-DMA buffers through temp_buffer only on IDF >= 5.2 */
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
@@ -423,6 +428,19 @@ esp_err_t nand_wait_for_ready(spi_nand_flash_device_t *dev, uint32_t expected_op
     if (dev->config.poll_short_commands && expected_operation_time_us <= 1000U) {
         initial_delay_us = 0;
         poll_delay_us = NAND_WAIT_POLL_MIN_US;
+#ifndef CONFIG_IDF_TARGET_LINUX
+        const int64_t now_us = esp_timer_get_time();
+        if (dev->last_poll_yield_us == 0) {
+            dev->last_poll_yield_us = now_us;
+        } else if ((now_us - dev->last_poll_yield_us) >= NAND_POLL_YIELD_INTERVAL_US) {
+            dev->last_poll_yield_us = now_us;
+            if (dev->wait_timer != NULL && dev->wait_sem != NULL) {
+                initial_delay_us = NAND_POLL_YIELD_SLEEP_US;
+            } else {
+                vTaskDelay(1);
+            }
+        }
+#endif
     }
 
     nand_sleep_us(dev, initial_delay_us);
@@ -450,7 +468,16 @@ esp_err_t nand_wait_for_ready(spi_nand_flash_device_t *dev, uint32_t expected_op
             return ESP_ERR_TIMEOUT;
         }
 
-        nand_sleep_us(dev, poll_delay_us);
+        uint32_t wait_us = poll_delay_us;
+        if (dev->config.poll_short_commands &&
+            wait_us < NAND_WAIT_BUSY_THRESHOLD_US) {
+            const int64_t now_us = esp_timer_get_time();
+            if ((now_us - dev->last_poll_yield_us) >= NAND_POLL_YIELD_INTERVAL_US) {
+                dev->last_poll_yield_us = now_us;
+                wait_us = NAND_POLL_YIELD_SLEEP_US;
+            }
+        }
+        nand_sleep_us(dev, wait_us);
     }
 }
 
