@@ -34,8 +34,8 @@ typedef struct {
 /**
  * @brief Attach the BQ27220 to the shared I2C bus and confirm it answers
  *
- * Applies BSP_BATTERY_CONFIG_DEFAULT() to the gauge RAM data memory. Matching
- * data is detected and left unchanged.
+ * Applies the default 65 mAh battery profile to the gauge RAM data memory.
+ * Matching data is detected and left unchanged.
  */
 esp_err_t bsp_battery_init(void);
 esp_err_t bsp_battery_deinit(void);
