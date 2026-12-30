@@ -1,0 +1,50 @@
+menu "Battery Calibration Config"
+
+    config BATCAL_CUTOFF_MV
+        int "Discharge cutoff voltage (mV)"
+        range 3050 3600
+        default 3300
+        help
+            Stop recording and shut down once battery voltage stays at or below
+            this threshold. Keep >= 3050 mV for DHDC 501220-65mAh because the
+            PCM (G3J) over-discharge cutoff is 3.00 +/- 0.05 V without auto-recovery.
+
+    config BATCAL_SAMPLE_INTERVAL_MS
+        int "Sampling interval (ms)"
+        range 1000 10000
+        default 2000
+        help
+            Interval between BQ27220 readings. BQ27220 standard commands should
+            not be polled faster than twice per second.
+
+    config BATCAL_SYNC_EVERY_SAMPLES
+        int "Flush and fsync interval (samples)"
+        range 1 60
+        default 10
+        help
+            Number of CSV rows buffered before fflush() and fsync() to NAND.
+
+    config BATCAL_DISCHARGE_DETECT_MA
+        int "Minimum discharge current to auto-start offline capture (mA)"
+        range 3 50
+        default 8
+        help
+            At boot, if average current is <= -N mA, the board assumes battery-only
+            operation and starts offline discharge logging automatically.
+
+    config BATCAL_DEFAULT_LOAD_MODE
+        bool "Default offline mode to display load (otherwise low-load)"
+        default n
+        help
+            Low-load mode keeps the display off for OCV/DOD11 and FCC extraction.
+            Display-load mode fills the CO5300 OLED at fixed brightness for typical
+            working-load EDV2/EDV1/EDV0 extraction.
+
+    config BATCAL_LOAD_BRIGHTNESS
+        int "Display brightness in load mode (%)"
+        range 10 100
+        default 80
+        help
+            Fixed CO5300 brightness used during display-load discharge capture.
+
+endmenu
