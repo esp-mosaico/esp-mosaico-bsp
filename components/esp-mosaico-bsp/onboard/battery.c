@@ -17,16 +17,18 @@ static bq27220_handle_t s_gauge;
 /* This wrapper borrows the BSP-owned bus and remains valid for the BSP lifetime. */
 static i2c_bus_handle_t s_battery_bus;
 
-/* Interim fixed-EDV profile characterized on two 80 mAh cells at 25 C. */
+/* Fixed-EDV profile characterized on DHDC 501220 3.7 V 65 mAh (28-32 C, 59 mA & 116 mA, 3.30 V cutoff). */
 static const parameter_cedv_t s_default_cedv = {
-    .full_charge_cap = 80,
-    .design_cap = 80,
+    .full_charge_cap = 75,
+    .design_cap = 65,
     .reserve_cap = 0,
-    .near_full = 5,
+    .near_full = 6,
     .self_discharge_rate = 20,
-    .EDV0 = 3000,
-    .EDV1 = 3410,
-    .EDV2 = 3530,
+    /* Working-load Fixed-EDV from 116 mA OLED load run (3.30 V system cutoff, PCM cutoff 3.00 +/- 0.05 V). */
+    .EDV0 = 3300,
+    .EDV1 = 3466,
+    .EDV2 = 3552,
+    /* Unused in Fixed-EDV mode (EDV_CMP = 0); kept for profile verification consistency. */
     .EMF = 3670,
     .C0 = 115,
     .R0 = 968,
@@ -34,25 +36,39 @@ static const parameter_cedv_t s_default_cedv = {
     .R1 = 4764,
     .TC = 11,
     .C1 = 0,
-    .DOD0 = 4147,
-    .DOD10 = 4002,
-    .DOD20 = 3969,
-    .DOD30 = 3938,
-    .DOD40 = 3880,
-    .DOD50 = 3824,
-    .DOD60 = 3794,
-    .DOD70 = 3753,
-    .DOD80 = 3677,
-    .DOD90 = 3574,
-    .DOD100 = 3490,
+    /* Dual-rate IR-compensated OCV table (R_dc = 0.60 Ohm, rested full OCV = 4191 mV, 3.30 V cutoff). */
+    .DOD0 = 4191,
+    .DOD10 = 4065,
+    .DOD20 = 3971,
+    .DOD30 = 3902,
+    .DOD40 = 3842,
+    .DOD50 = 3794,
+    .DOD60 = 3755,
+    .DOD70 = 3726,
+    .DOD80 = 3695,
+    .DOD90 = 3653,
+    .DOD100 = 3357,
 };
 
 static const gauging_config_t s_default_gauging = {
     .CCT = true,
+    .CSYNC = true,
     .SC = true,
+    .FIXED_EDV0 = true,
     .FCC_LIM = true,
     .FC_FOR_VDQ = true,
     .IGNORE_SD = true,
+};
+
+/* Current and SYSDWN thresholds tuned for 65 mAh cell (3.30 V system cutoff, 100 mV clear hysteresis). */
+static const bq27220_dm_param_t s_default_extra_dm[] = {
+    {BQ_DM_TAPER_CURRENT, 10},
+    {BQ_DM_DISCHARGE_DETECTION_THRESHOLD, 10},
+    {BQ_DM_CHARGE_DETECTION_THRESHOLD, 10},
+    {BQ_DM_QUIT_CURRENT, 5},
+    {BQ_DM_SYSDOWN_SET_VOLT_THRESHOLD, 3300},
+    {BQ_DM_SYSDOWN_SET_VOLT_TIME, 2},
+    {BQ_DM_SYSDOWN_CLEAR_VOLT_THRESHOLD, 3400},
 };
 
 static esp_err_t battery_attach(void)
@@ -84,22 +100,18 @@ static esp_err_t battery_attach(void)
         .i2c_bus = s_battery_bus,
         .cfg = &s_default_gauging,
         .cedv = &s_default_cedv,
+        .extra_dm_params = s_default_extra_dm,
+        .extra_dm_param_count = sizeof(s_default_extra_dm) / sizeof(s_default_extra_dm[0]),
     };
     s_gauge = bq27220_create(&config);
     ESP_RETURN_ON_FALSE(s_gauge, ESP_FAIL, TAG, "attach BQ27220 0x%02X failed", BSP_BATTERY_I2C_ADDR);
-    const esp_err_t seal_ret = bq27220_seal(s_gauge);
-    if (seal_ret != ESP_OK) {
-        ESP_LOGE(TAG, "seal BQ27220 after initialization failed: %s", esp_err_to_name(seal_ret));
-        bq27220_delete(s_gauge);
-        s_gauge = NULL;
-        return seal_ret;
-    }
 
     const uint16_t voltage_mv = bq27220_get_voltage(s_gauge);
     ESP_LOGI(TAG, "BQ27220 online: address=0x%02X SDA=%d SCL=%d %u mV", BSP_BATTERY_I2C_ADDR,
              v1_0 ? BSP_I2C_SDA_V1_0 : BSP_I2C_SDA_V1_2,
              v1_0 ? BSP_I2C_SCL_V1_0 : BSP_I2C_SCL_V1_2, voltage_mv);
-    ESP_LOGI(TAG, "BQ27220 default profile active: %u mAh EDV=%u/%u/%u mV", s_default_cedv.design_cap,
+    ESP_LOGI(TAG, "BQ27220 default profile active: design=%u mAh fcc=%u mAh EDV=%u/%u/%u mV",
+             s_default_cedv.design_cap, s_default_cedv.full_charge_cap,
              s_default_cedv.EDV0, s_default_cedv.EDV1, s_default_cedv.EDV2);
     return ESP_OK;
 }

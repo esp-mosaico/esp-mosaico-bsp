@@ -158,6 +158,7 @@ Each example is a standalone ESP-IDF project. Follow its README for build steps,
 | [`imu_gesture`](examples/imu_gesture) | BMI270 shake, tilt, and flip recognition |
 | [`low_power_wakeup`](examples/low_power_wakeup) | Board shutdown sequence and timer deep-sleep wakeup |
 | [`device_settings`](examples/device_settings) | Versioned and validated product settings stored in NVS |
+| [`battery_calibration`](examples/battery_calibration) | Offline BQ27220 discharge logger and CEDV parameter analyzer stored on SPI NAND |
 
 ### Camera and AI
 

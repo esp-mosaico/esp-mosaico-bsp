@@ -1,0 +1,9 @@
+dependencies:
+  idf:
+    version: ">=6.2"
+
+  esp-mosaico-bsp:
+    path: ../../../components/esp-mosaico-bsp
+
+  mosaico_nand_storage:
+    path: ../../../components/mosaico_nand_storage
