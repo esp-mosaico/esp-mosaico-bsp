@@ -200,9 +200,14 @@ void dhara_map_set_l2p_cache(struct dhara_map *m,
 
 int dhara_map_resume(struct dhara_map *m, dhara_error_t *err)
 {
+    m->recovery_paused = 0;
     if (dhara_journal_resume(&m->journal, err) < 0) {
         m->count = 0;
         l2p_fill(m, DHARA_PAGE_NONE);
+#if CONFIG_DHARA_MAP_PATH_CACHE
+        m->prev_target = DHARA_SECTOR_NONE;
+        m->prev_root   = DHARA_PAGE_NONE;
+#endif /* CONFIG_DHARA_MAP_PATH_CACHE */
         return -1;
     }
 
@@ -219,7 +224,9 @@ int dhara_map_resume(struct dhara_map *m, dhara_error_t *err)
 
 void dhara_map_clear(struct dhara_map *m)
 {
-    if (m->count) {
+    m->recovery_paused = 0;
+    if (m->count || dhara_journal_in_recovery(&m->journal) ||
+            (m->journal.flags & DHARA_JOURNAL_F_HEAD_PARKED)) {
         m->count = 0;
         dhara_journal_clear(&m->journal);
 #if CONFIG_DHARA_MAP_PATH_CACHE
@@ -242,6 +249,11 @@ dhara_sector_t dhara_map_capacity(const struct dhara_map *m)
     }
 
     return cap - reserve - safety_margin;
+}
+
+static inline int valid_user_page(const struct dhara_journal *j, dhara_page_t p)
+{
+    return dhara_journal_is_user_page(j, p);
 }
 
 /* Trace the path from the root to the given sector, emitting
@@ -273,6 +285,16 @@ static int trace_path(struct dhara_map *m, dhara_sector_t target,
         goto not_found;
     }
 
+    if (!valid_user_page(&m->journal, p)) {
+#if CONFIG_DHARA_MAP_PATH_CACHE
+        if (!new_meta) {
+            m->prev_target = DHARA_SECTOR_NONE;
+        }
+#endif /* CONFIG_DHARA_MAP_PATH_CACHE */
+        dhara_set_error(err, DHARA_E_CORRUPT_MAP);
+        return -1;
+    }
+
 #if CONFIG_DHARA_MAP_PATH_CACHE
     /* Read-only fast path: reuse the last successful trace when the journal
      * root is unchanged and target shares a prefix with prev_target. Walk
@@ -290,6 +312,11 @@ static int trace_path(struct dhara_map *m, dhara_sector_t target,
             p = m->prev_path[depth - 1];
             if (p == DHARA_PAGE_NONE) {
                 goto not_found;
+            }
+            if (!valid_user_page(&m->journal, p)) {
+                m->prev_target = DHARA_SECTOR_NONE;
+                dhara_set_error(err, DHARA_E_CORRUPT_MAP);
+                return -1;
             }
             if (dhara_journal_read_meta(&m->journal, p, meta, err) < 0) {
                 m->prev_target = DHARA_SECTOR_NONE;
@@ -335,6 +362,16 @@ resume:
             if (p == DHARA_PAGE_NONE) {
                 depth++;
                 goto not_found;
+            }
+
+            if (!valid_user_page(&m->journal, p)) {
+#if CONFIG_DHARA_MAP_PATH_CACHE
+                if (!new_meta) {
+                    m->prev_target = DHARA_SECTOR_NONE;
+                }
+#endif /* CONFIG_DHARA_MAP_PATH_CACHE */
+                dhara_set_error(err, DHARA_E_CORRUPT_MAP);
+                return -1;
             }
 
             /* At the final radix level the loop terminates immediately, so meta is unused. */
@@ -464,7 +501,8 @@ static int raw_gc(struct dhara_map *m, dhara_page_t src,
     if (dhara_journal_read_meta(&m->journal, src, meta, &my_err) < 0) {
         /* Skip unreadable checkpoint groups (e.g. an uncommitted torn checkpoint
          * from a power cut) during normal GC/sync so the journal tail never wedges. */
-        if ((my_err == DHARA_E_ECC) && !dhara_journal_in_recovery(&m->journal)) {
+        if (((my_err == DHARA_E_ECC) || (my_err == DHARA_E_CORRUPT_MAP)) &&
+                !dhara_journal_in_recovery(&m->journal)) {
             return 0;
         }
         dhara_set_error(err, my_err);
@@ -549,6 +587,12 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
     int restart_count = 0;
 
     if (cause != DHARA_E_RECOVER) {
+        if (dhara_journal_in_recovery(&m->journal) &&
+                ((cause == DHARA_E_NONE) || (cause == DHARA_E_TOO_BAD) ||
+                 (cause == DHARA_E_JOURNAL_FULL))) {
+            l2p_fill(m, DHARA_L2P_UNKNOWN);
+            m->recovery_paused = 1;
+        }
         dhara_set_error(err, cause);
         return -1;
     }
@@ -557,8 +601,17 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
     l2p_fill(m, DHARA_L2P_UNKNOWN);
     m->recovery_paused = 0;
     while (dhara_journal_in_recovery(&m->journal)) {
-        dhara_page_t p = dhara_journal_next_recoverable(&m->journal);
         dhara_error_t my_err;
+        if (dhara_journal_ensure_meta_dumped(&m->journal, &my_err) < 0) {
+            if ((my_err == DHARA_E_NONE) || (my_err == DHARA_E_TOO_BAD) ||
+                    (my_err == DHARA_E_JOURNAL_FULL)) {
+                m->recovery_paused = 1;
+            }
+            dhara_set_error(err, my_err);
+            return -1;
+        }
+
+        dhara_page_t p = dhara_journal_next_recoverable(&m->journal);
         int ret;
 
         if (p == DHARA_PAGE_NONE) {
@@ -569,14 +622,15 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
 
         if (ret < 0) {
             if (my_err != DHARA_E_RECOVER) {
-                /* E_NONE (a transient driver failure) and E_TOO_BAD
-                 * (no good block for the head) fail before p is
-                 * programmed and leave the recovery unchanged: the
-                 * next write resumes it at p. Other errors skip p.
-                 */
+                /* E_NONE, E_TOO_BAD, and E_JOURNAL_FULL fail before p is programmed:
+                 * rewind so the next write retries p. Other errors (e.g. E_ECC) skip p
+                 * while still pausing recovery so F_RECOVERY never wedges permanently. */
                 if ((my_err == DHARA_E_NONE) ||
-                        (my_err == DHARA_E_TOO_BAD)) {
+                        (my_err == DHARA_E_TOO_BAD) ||
+                        (my_err == DHARA_E_JOURNAL_FULL)) {
                     dhara_journal_retry_recoverable(&m->journal, p);
+                }
+                if (dhara_journal_in_recovery(&m->journal)) {
                     m->recovery_paused = 1;
                 }
 
@@ -585,6 +639,9 @@ static int try_recover(struct dhara_map *m, dhara_error_t cause,
             }
 
             if (restart_count >= DHARA_MAX_RETRIES) {
+                if (dhara_journal_in_recovery(&m->journal)) {
+                    m->recovery_paused = 1;
+                }
                 dhara_set_error(err, DHARA_E_TOO_BAD);
                 return -1;
             }
@@ -609,18 +666,103 @@ static int resume_recovery(struct dhara_map *m, dhara_error_t *err)
     return try_recover(m, DHARA_E_RECOVER, err);
 }
 
+static dhara_page_t journal_active_span(const struct dhara_journal *j)
+{
+    dhara_page_t num_pages = j->head;
+    dhara_page_t num_cps = j->head >> j->log2_ppc;
+
+    if (j->head < j->tail) {
+        const dhara_page_t total_pages = j->nand->num_blocks << j->nand->log2_ppb;
+
+        num_pages += total_pages;
+        num_cps += total_pages >> j->log2_ppc;
+    }
+
+    num_pages -= j->tail;
+    num_cps -= j->tail >> j->log2_ppc;
+    return num_pages - num_cps;
+}
+
 static int auto_gc(struct dhara_map *m, dhara_error_t *err)
 {
     int i;
+
+    /* Unpark a full-resume journal before attempting any new write. */
+    while ((m->journal.flags & DHARA_JOURNAL_F_HEAD_PARKED) &&
+            !dhara_journal_can_unpark(&m->journal)) {
+        if (!m->count) {
+            dhara_map_clear(m);
+            return 0;
+        }
+        const dhara_page_t prev_tail_sync = m->journal.tail_sync;
+        if (dhara_map_gc(m, err) < 0) {
+            return -1;
+        }
+        if (m->journal.tail_sync == prev_tail_sync) {
+            dhara_set_error(err, DHARA_E_JOURNAL_FULL);
+            return -1;
+        }
+    }
 
     if (dhara_journal_size(&m->journal) < dhara_map_capacity(m)) {
         return 0;
     }
 
-    for (i = 0; i <= m->gc_ratio; i++)
+    for (i = 0; i <= m->gc_ratio; i++) {
         if (dhara_map_gc(m, err) < 0) {
             return -1;
         }
+        if (dhara_journal_size(&m->journal) < dhara_map_capacity(m)) {
+            break;
+        }
+    }
+
+    /* Keep at least 2 free good blocks before tail so abrupt resets do not strand head in F_HEAD_PARKED.
+     * Bound per-write headroom GC steps to amortize live-page relocation stalls. */
+    const dhara_page_t j_cap = dhara_journal_capacity(&m->journal);
+    const dhara_page_t upages_per_blk =
+        ((dhara_page_t)1U << (m->journal.nand->log2_ppb - m->journal.log2_ppc)) *
+        (((dhara_page_t)1U << m->journal.log2_ppc) - 1U);
+    if (j_cap > 2U * upages_per_blk) {
+        const dhara_page_t low_headroom = j_cap - 2U * upages_per_blk;
+        const dhara_page_t cp_period = (dhara_page_t)1U << m->journal.log2_ppc;
+        const int low_free_blocks = (dhara_journal_free_blocks_before_tail(&m->journal, 2) < 2);
+
+        if ((low_free_blocks || (dhara_journal_size(&m->journal) >= low_headroom)) &&
+                (m->count < low_headroom)) {
+            const dhara_page_t target_span = (low_headroom > cp_period) ? (low_headroom - cp_period) : 0U;
+            const dhara_page_t max_steps = (dhara_page_t)((m->gc_ratio + 1U) * 4U);
+            dhara_page_t steps = 0;
+
+            /* Commit drained tail blocks first before spending spare space on extra GC. */
+            if (((m->journal.tail >> m->journal.nand->log2_ppb) !=
+                    (m->journal.tail_sync >> m->journal.nand->log2_ppb)) &&
+                    !dhara_journal_is_clean(&m->journal)) {
+                if (dhara_map_sync(m, err) < 0) {
+                    return -1;
+                }
+            }
+
+            while ((steps < max_steps) &&
+                    (dhara_journal_size(&m->journal) < j_cap) &&
+                    ((dhara_journal_free_blocks_before_tail(&m->journal, 2) < 2) ||
+                     (journal_active_span(&m->journal) >= target_span)) &&
+                    (dhara_journal_peek(&m->journal) != DHARA_PAGE_NONE)) {
+                if (dhara_map_gc(m, err) < 0) {
+                    return -1;
+                }
+                steps++;
+            }
+            if ((low_free_blocks || (dhara_journal_size(&m->journal) >= low_headroom)) &&
+                    ((m->journal.tail >> m->journal.nand->log2_ppb) !=
+                     (m->journal.tail_sync >> m->journal.nand->log2_ppb)) &&
+                    !dhara_journal_is_clean(&m->journal)) {
+                if (dhara_map_sync(m, err) < 0) {
+                    return -1;
+                }
+            }
+        }
+    }
 
     return 0;
 }
@@ -781,6 +923,11 @@ static int try_delete(struct dhara_map *m, dhara_sector_t s,
     /* Rewrite the cousin with an up-to-date path which doesn't
      * point to the original node.
      */
+    if (!valid_user_page(&m->journal, alt_page)) {
+        dhara_set_error(err, DHARA_E_CORRUPT_MAP);
+        return -1;
+    }
+
     if (dhara_journal_read_meta(&m->journal, alt_page, alt_meta, err) < 0) {
         return -1;
     }
@@ -828,8 +975,11 @@ int dhara_map_trim(struct dhara_map *m, dhara_sector_t s, dhara_error_t *err)
     for (;;) {
         dhara_error_t my_err;
 
-        if (auto_gc(m, err) < 0) {
-            return -1;
+        /* Deleting the last mapped sector clears the journal directly without writing a page. */
+        if (m->count > 1U) {
+            if (auto_gc(m, err) < 0) {
+                return -1;
+            }
         }
 
         if (!try_delete(m, s, &my_err)) {
@@ -974,11 +1124,24 @@ int dhara_map_refresh_block(struct dhara_map *m, dhara_block_t b,
         return 0;
     }
 
-    /* Snapshot the current head limit if refreshing the active open block. */
+    /* Flush and leave an active open block so weak pages never relocate into the same block. */
     if ((m->journal.head >> n->log2_ppb) == b) {
-        end = m->journal.head;
+        if (!dhara_journal_is_clean(&m->journal)) {
+            if (dhara_map_sync(m, err) < 0) {
+                return -1;
+            }
+        }
+        if ((m->journal.head >> n->log2_ppb) == b) {
+            end = m->journal.head;
+            if (!(m->journal.flags & DHARA_JOURNAL_F_HEAD_PARKED)) {
+                if (dhara_journal_advance_block(&m->journal, err) < 0) {
+                    return -1;
+                }
+            }
+        }
     }
 
+    int had_ecc = 0;
     for (dhara_page_t q = start; q < end; q++) {
         uint8_t meta[DHARA_META_SIZE];
         dhara_sector_t id;
@@ -991,7 +1154,8 @@ int dhara_map_refresh_block(struct dhara_map *m, dhara_block_t b,
 
         if (dhara_journal_read_meta(&m->journal, q, meta, &my_err) < 0) {
             /* Skip unreadable checkpoint groups so remaining good pages can still be rescued. */
-            if (my_err == DHARA_E_ECC) {
+            if ((my_err == DHARA_E_ECC) || (my_err == DHARA_E_CORRUPT_MAP)) {
+                had_ecc |= (my_err == DHARA_E_ECC);
                 continue;
             }
             dhara_set_error(err, my_err);
@@ -1007,6 +1171,10 @@ int dhara_map_refresh_block(struct dhara_map *m, dhara_block_t b,
             if (my_err == DHARA_E_NOT_FOUND) {
                 continue;
             }
+            if (my_err == DHARA_E_ECC) {
+                had_ecc = 1;
+                continue;
+            }
             dhara_set_error(err, my_err);
             return -1;
         }
@@ -1015,10 +1183,20 @@ int dhara_map_refresh_block(struct dhara_map *m, dhara_block_t b,
             continue;
         }
 
-        if (relocate_page_if_live(m, id, q, err) < 0) {
+        if (relocate_page_if_live(m, id, q, &my_err) < 0) {
+            /* Keep rescuing subsequent readable pages even when one page is uncorrectable. */
+            if (my_err == DHARA_E_ECC) {
+                had_ecc = 1;
+                continue;
+            }
+            dhara_set_error(err, my_err);
             return -1;
         }
     }
 
+    if (had_ecc) {
+        dhara_set_error(err, DHARA_E_ECC);
+        return -1;
+    }
     return 0;
 }

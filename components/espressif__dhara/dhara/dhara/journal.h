@@ -49,7 +49,9 @@
 #define DHARA_JOURNAL_F_DIRTY       0x01
 #define DHARA_JOURNAL_F_BAD_META    0x02
 #define DHARA_JOURNAL_F_RECOVERY    0x04
-#define DHARA_JOURNAL_F_ENUM_DONE   0x08
+#define DHARA_JOURNAL_F_ENUM_DONE     0x08
+#define DHARA_JOURNAL_F_HEAD_PARKED   0x10
+#define DHARA_JOURNAL_F_NEED_DUMP_META 0x20
 
 /* The journal layer presents the NAND pages as a double-ended queue.
  * Pages, with associated metadata may be pushed onto the end of the
@@ -158,6 +160,25 @@ dhara_page_t dhara_journal_capacity(const struct dhara_journal *j);
  */
 dhara_page_t dhara_journal_size(const struct dhara_journal *j);
 
+/* Return non-zero if p is a valid user-data page (in bounds and not a checkpoint slot). */
+static inline int dhara_journal_is_user_page(const struct dhara_journal *j,
+                                             dhara_page_t p)
+{
+    const dhara_page_t total_pages =
+        (dhara_page_t)j->nand->num_blocks << j->nand->log2_ppb;
+    const dhara_page_t ppc_mask = ((dhara_page_t)1U << j->log2_ppc) - 1U;
+
+    return (p < total_pages) && (((p + 1U) & ppc_mask) != 0U);
+}
+
+/* Return non-zero if the journal head is not parked, or if at least one
+ * good block now exists strictly before tail_sync so it can unpark.
+ */
+int dhara_journal_can_unpark(const struct dhara_journal *j);
+
+/* Count good blocks strictly between head's block and tail_sync's block, capped at limit. */
+int dhara_journal_free_blocks_before_tail(const struct dhara_journal *j, int limit);
+
 /* Obtain a pointer to the cookie data */
 static inline uint8_t *dhara_journal_cookie(const struct dhara_journal *j)
 {
@@ -260,6 +281,12 @@ static inline int dhara_journal_in_recovery(const struct dhara_journal *j)
 }
 
 dhara_page_t dhara_journal_next_recoverable(struct dhara_journal *j);
+
+/* Retry dumping buffered recovery metadata if an earlier dump_meta() failed. */
+int dhara_journal_ensure_meta_dumped(struct dhara_journal *j, dhara_error_t *err);
+
+/* Advance a clean, unparked head to the start of the next erase block. */
+int dhara_journal_advance_block(struct dhara_journal *j, dhara_error_t *err);
 
 /* Make the next call to dhara_journal_next_recoverable() return p, the
  * page it last returned, again (DHARA_PAGE_NONE: no change). Only valid
