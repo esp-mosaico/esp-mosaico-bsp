@@ -6145,6 +6145,13 @@ int lfs_rename(lfs_t *lfs, const char *oldpath, const char *newpath) {
 }
 #endif
 
+int esp_lfs_stat_attr(lfs_t *lfs, const char *path, struct lfs_info *info,
+                      uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                      lfs_ssize_t *out_attr_res);
+int esp_lfs_dir_read_attr(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info,
+                          uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                          lfs_ssize_t *out_attr_res);
+
 int lfs_stat(lfs_t *lfs, const char *path, struct lfs_info *info) {
     int err = LFS_LOCK(lfs->cfg);
     if (err) {
@@ -6173,6 +6180,63 @@ lfs_ssize_t lfs_getattr(lfs_t *lfs, const char *path,
     LFS_TRACE("lfs_getattr -> %"PRId32, res);
     LFS_UNLOCK(lfs->cfg);
     return res;
+}
+
+/* Single-traversal stat + optional user attribute lookup sharing the found mdir/id. */
+int esp_lfs_stat_attr(lfs_t *lfs, const char *path, struct lfs_info *info,
+                      uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                      lfs_ssize_t *out_attr_res) {
+    int err = LFS_LOCK(lfs->cfg);
+    if (err) {
+        return err;
+    }
+
+    memset(info, 0, sizeof(*info));
+    lfs_mdir_t cwd;
+    lfs_stag_t tag = lfs_dir_find(lfs, &cwd, &path, NULL);
+    if (tag < 0) {
+        LFS_UNLOCK(lfs->cfg);
+        return (int)tag;
+    }
+    if (strchr(path, '/') != NULL && lfs_tag_type3(tag) != LFS_TYPE_DIR) {
+        LFS_UNLOCK(lfs->cfg);
+        return LFS_ERR_NOTDIR;
+    }
+
+    err = lfs_dir_getinfo(lfs, &cwd, lfs_tag_id(tag), info);
+    if (err < 0) {
+        LFS_UNLOCK(lfs->cfg);
+        return err;
+    }
+
+    if (out_attr_res != NULL) {
+        if (attr_buf == NULL || attr_size == 0) {
+            *out_attr_res = LFS_ERR_NOATTR;
+        } else {
+            uint16_t id = lfs_tag_id(tag);
+            if (id == 0x3ff) {
+                id = 0;
+                err = lfs_dir_fetch(lfs, &cwd, lfs->root);
+                if (err < 0) {
+                    *out_attr_res = err;
+                    LFS_UNLOCK(lfs->cfg);
+                    return 0;
+                }
+            }
+            lfs_stag_t atag = lfs_dir_get(lfs, &cwd, LFS_MKTAG(0x7ff, 0x3ff, 0),
+                    LFS_MKTAG(LFS_TYPE_USERATTR + attr_type,
+                        id, lfs_min(attr_size, lfs->attr_max)),
+                    attr_buf);
+            if (atag < 0) {
+                *out_attr_res = (atag == LFS_ERR_NOENT) ? LFS_ERR_NOATTR : atag;
+            } else {
+                *out_attr_res = lfs_tag_size(atag);
+            }
+        }
+    }
+
+    LFS_UNLOCK(lfs->cfg);
+    return 0;
 }
 
 #ifndef LFS_READONLY
@@ -6452,6 +6516,37 @@ int lfs_dir_read(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info) {
     LFS_TRACE("lfs_dir_read -> %d", err);
     LFS_UNLOCK(lfs->cfg);
     return err;
+}
+
+/* Read the next directory entry along with an optional user attribute from the cached mdir. */
+int esp_lfs_dir_read_attr(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info,
+                          uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                          lfs_ssize_t *out_attr_res) {
+    int err = LFS_LOCK(lfs->cfg);
+    if (err) {
+        return err;
+    }
+
+    bool is_synthetic = (dir->pos < 2);
+    int res = lfs_dir_read_(lfs, dir, info);
+    if (res > 0 && out_attr_res != NULL) {
+        if (is_synthetic || dir->id == 0 || attr_buf == NULL || attr_size == 0) {
+            *out_attr_res = LFS_ERR_NOATTR;
+        } else {
+            lfs_stag_t atag = lfs_dir_get(lfs, &dir->m, LFS_MKTAG(0x7ff, 0x3ff, 0),
+                    LFS_MKTAG(LFS_TYPE_USERATTR + attr_type,
+                        (uint16_t)(dir->id - 1U), lfs_min(attr_size, lfs->attr_max)),
+                    attr_buf);
+            if (atag < 0) {
+                *out_attr_res = (atag == LFS_ERR_NOENT) ? LFS_ERR_NOATTR : atag;
+            } else {
+                *out_attr_res = lfs_tag_size(atag);
+            }
+        }
+    }
+
+    LFS_UNLOCK(lfs->cfg);
+    return res;
 }
 
 int lfs_dir_seek(lfs_t *lfs, lfs_dir_t *dir, lfs_off_t off) {

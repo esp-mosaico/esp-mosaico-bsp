@@ -72,12 +72,22 @@
 /**
  * @brief littlefs DIR structure
  */
-typedef struct {
-    DIR dir;            /*!< VFS DIR struct */
-    lfs_dir_t d;        /*!< littlefs DIR struct */
-    struct dirent e;    /*!< Last open dirent */
-    long offset;        /*!< Offset of the current dirent */
-    char *path;         /*!< Requested directory name */
+typedef struct _vfs_littlefs_dir_t {
+    DIR dir;                          /*!< VFS DIR struct */
+    lfs_dir_t d;                      /*!< littlefs DIR struct */
+    struct dirent e;                  /*!< Last open dirent */
+    long offset;                      /*!< Offset of the current dirent */
+    char *path;                       /*!< Requested directory name */
+    size_t trimmed_path_len;          /*!< Path length without trailing slashes */
+    uint32_t last_write_gen;          /*!< efs->write_gen when last entry was cached */
+    bool has_last_info;               /*!< True when cached entry metadata is valid */
+    uint8_t last_type;                /*!< LFS entry type of the last read entry */
+    lfs_size_t last_size;             /*!< File size of the last read entry */
+#if CONFIG_LITTLEFS_USE_MTIME
+    time_t last_mtime;                /*!< mtime of the last read entry */
+#endif
+    char last_name[CONFIG_LITTLEFS_OBJ_NAME_LEN + 1]; /*!< Cached entry name under efs->lock */
+    struct _vfs_littlefs_dir_t *next; /*!< Next open directory in efs->dir_list */
 } vfs_littlefs_dir_t;
 
 static int       vfs_littlefs_open(void* ctx, const char * path, int flags, int mode);
@@ -139,13 +149,13 @@ static esp_err_t esp_littlefs_init_blockdev(esp_littlefs_t** efs, esp_blockdev_h
 #if CONFIG_LITTLEFS_USE_MTIME
 static int       vfs_littlefs_utime(void *ctx, const char *path, const struct utimbuf *times);
 static int       esp_littlefs_update_mtime_attr(esp_littlefs_t *efs, const char *path, time_t t);
+#if CONFIG_LITTLEFS_MTIME_USE_NONCE || CONFIG_LITTLEFS_OPEN_DIR
 static time_t    esp_littlefs_get_mtime_attr(esp_littlefs_t *efs, const char *path);
+#endif
 static time_t    esp_littlefs_get_updated_time(esp_littlefs_t *efs, vfs_littlefs_file_t *file, const char *path);
 #endif
 
 #ifndef CONFIG_LITTLEFS_USE_ONLY_HASH
-/* The only way in LittleFS to get info is via a path (lfs_stat), so it cannot
- * be done if the path isn't stored. */
 static int     vfs_littlefs_fstat(void* ctx, int fd, struct stat * st);
 #endif
 
@@ -202,6 +212,9 @@ static void esp_littlefs_free_fds(esp_littlefs_t * efs) {
     free(efs->cache);
     efs->cache = 0;
     efs->cache_size = efs->fd_count = 0;
+#ifdef CONFIG_VFS_SUPPORT_DIR
+    efs->dir_list = NULL;
+#endif
 }
 
 static int lfs_errno_remap(enum lfs_error err) {
@@ -968,7 +981,10 @@ static void esp_littlefs_free(esp_littlefs_t ** efs)
  */
 static void esp_littlefs_dir_free(vfs_littlefs_dir_t *dir){
     if(dir == NULL) return;
-    if(dir->path) free(dir->path);
+    if(dir->path) {
+        free(dir->path);
+        dir->path = NULL;
+    }
     free(dir);
 }
 #endif
@@ -1768,14 +1784,10 @@ static inline void esp_littlefs_before_write(esp_littlefs_t *efs)
 #endif
 }
 
-/* Must be called while holding efs->lock to invalidate any concurrent lookahead snapshot. */
+/* Must be called while holding efs->lock to invalidate concurrent snapshots and dir caches. */
 static inline void esp_littlefs_mark_write(esp_littlefs_t *efs)
 {
-#if ESP_LITTLEFS_HAS_BLOCKDEV
     efs->write_gen++;
-#else
-    (void)efs;
-#endif
 }
 
 
@@ -2471,8 +2483,6 @@ static int vfs_littlefs_fsync(void* ctx, int fd)
 #ifndef CONFIG_LITTLEFS_USE_ONLY_HASH
 static int vfs_littlefs_fstat(void* ctx, int fd, struct stat * st) {
     esp_littlefs_t * efs = (esp_littlefs_t *)ctx;
-    struct lfs_info info;
-    int res;
     vfs_littlefs_file_t *file = NULL;
 
     memset(st, 0, sizeof(struct stat));
@@ -2486,12 +2496,26 @@ static int vfs_littlefs_fstat(void* ctx, int fd, struct stat * st) {
         errno = EBADF;
         return -1;
     }
-    res = lfs_stat(efs->fs, file->path, &info);
-    if (res < 0) {
-        errno = lfs_errno_remap(res);
+
+#if CONFIG_LITTLEFS_OPEN_DIR
+    if ((file->file.flags & O_DIRECTORY) != 0) {
+#if CONFIG_LITTLEFS_USE_MTIME
+        st->st_mtime = esp_littlefs_get_mtime_attr(efs, file->path);
+#endif
         sem_give(efs);
-        ESP_LOGV(ESP_LITTLEFS_TAG, "Failed to stat file \"%s\". Error %s (%d)",
-                file->path, esp_littlefs_errno(res), res);
+        st->st_mode = S_IFDIR;
+        st->st_size = 0;
+        return 0;
+    }
+#endif
+
+    /* Query open-file metadata in O(1) without rescanning the parent directory chain. */
+    lfs_soff_t size = lfs_file_size(efs->fs, &file->file);
+    if (size < 0) {
+        errno = lfs_errno_remap((enum lfs_error)size);
+        sem_give(efs);
+        ESP_LOGV(ESP_LITTLEFS_TAG, "Failed to get size for FD %d. Error %s (%d)",
+                fd, esp_littlefs_errno((enum lfs_error)size), (int)size);
         return -1;
     }
 
@@ -2500,21 +2524,45 @@ static int vfs_littlefs_fstat(void* ctx, int fd, struct stat * st) {
 #endif
 
     sem_give(efs);
-    if(info.type==LFS_TYPE_REG){
-        // Regular File
-        st->st_mode = S_IFREG;
-        st->st_size = info.size;
-    }
-    else{
-        // Directory
-        st->st_mode = S_IFDIR;
-        st->st_size = 0;  // info.size is only valid for REG files
-    }
+    st->st_mode = S_IFREG;
+    st->st_size = size;
     return 0;
 }
 #endif
 
 #ifdef CONFIG_VFS_SUPPORT_DIR
+static bool esp_littlefs_stat_from_dir_cache(esp_littlefs_t *efs, const char *path, struct stat *st) {
+    for (vfs_littlefs_dir_t *d = efs->dir_list; d != NULL; d = d->next) {
+        if (!d->has_last_info || d->last_write_gen != efs->write_gen) {
+            continue;
+        }
+        if (d->trimmed_path_len > 0 && strncmp(path, d->path, d->trimmed_path_len) != 0) {
+            continue;
+        }
+        if (path[d->trimmed_path_len] != '/') {
+            continue;
+        }
+        const char *rest = path + d->trimmed_path_len;
+        while (*rest == '/') {
+            rest++;
+        }
+        if (rest[0] != '\0' && strcmp(rest, d->last_name) == 0) {
+#if CONFIG_LITTLEFS_USE_MTIME
+            st->st_mtime = d->last_mtime;
+#endif
+            if (d->last_type == LFS_TYPE_REG) {
+                st->st_mode = S_IFREG;
+                st->st_size = d->last_size;
+            } else {
+                st->st_mode = S_IFDIR;
+                st->st_size = 0;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 static int vfs_littlefs_stat(void* ctx, const char * path, struct stat * st) {
     assert(path);
     esp_littlefs_t * efs = (esp_littlefs_t *)ctx;
@@ -2525,7 +2573,18 @@ static int vfs_littlefs_stat(void* ctx, const char * path, struct stat * st) {
     st->st_blksize = efs->cfg.block_size;
 
     sem_take(efs);
-    res = lfs_stat(efs->fs, path, &info);
+    if (esp_littlefs_stat_from_dir_cache(efs, path, st)) {
+        sem_give(efs);
+        return 0;
+    }
+#if CONFIG_LITTLEFS_USE_MTIME
+    time_t mtime = -1;
+    lfs_ssize_t attr_res = LFS_ERR_NOATTR;
+    res = esp_lfs_stat_attr(efs->fs, path, &info, ESP_LITTLEFS_ATTR_MTIME,
+                            &mtime, sizeof(mtime), &attr_res);
+#else
+    res = esp_lfs_stat_attr(efs->fs, path, &info, 0, NULL, 0, NULL);
+#endif
     if (res < 0) {
         errno = lfs_errno_remap(res);
         sem_give(efs);
@@ -2536,7 +2595,7 @@ static int vfs_littlefs_stat(void* ctx, const char * path, struct stat * st) {
         return -1;
     }
 #if CONFIG_LITTLEFS_USE_MTIME
-    st->st_mtime = esp_littlefs_get_mtime_attr(efs, path);
+    st->st_mtime = (attr_res == (lfs_ssize_t)sizeof(mtime)) ? mtime : (time_t)-1;
 #endif
     sem_give(efs);
     if(info.type==LFS_TYPE_REG){
@@ -2669,9 +2728,17 @@ static DIR* vfs_littlefs_opendir(void* ctx, const char* name) {
         ESP_LOGE(ESP_LITTLEFS_TAG, "dir path name could not be malloced");
         goto exit;
     }
+    dir->trimmed_path_len = strlen(dir->path);
+    while (dir->trimmed_path_len > 0 && dir->path[dir->trimmed_path_len - 1] == '/') {
+        dir->trimmed_path_len--;
+    }
 
     sem_take(efs);
     res = lfs_dir_open(efs->fs, &dir->d, dir->path);
+    if (res == 0) {
+        dir->next = efs->dir_list;
+        efs->dir_list = dir;
+    }
     sem_give(efs);
     if (res < 0) {
         errno = lfs_errno_remap(res);
@@ -2698,6 +2765,15 @@ static int vfs_littlefs_closedir(void* ctx, DIR* pdir) {
     int res;
 
     sem_take(efs);
+    vfs_littlefs_dir_t **prev = &efs->dir_list;
+    while (*prev != NULL) {
+        if (*prev == dir) {
+            *prev = dir->next;
+            dir->next = NULL;
+            break;
+        }
+        prev = &(*prev)->next;
+    }
     res = lfs_dir_close(efs->fs, &dir->d);
     sem_give(efs);
     if (res < 0) {
@@ -2733,11 +2809,36 @@ static int vfs_littlefs_readdir_r(void* ctx, DIR* pdir,
     vfs_littlefs_dir_t * dir = (vfs_littlefs_dir_t *) pdir;
     int res;
     struct lfs_info info = { 0 };
+#if CONFIG_LITTLEFS_USE_MTIME
+    time_t mtime = -1;
+    lfs_ssize_t attr_res = LFS_ERR_NOATTR;
+#endif
 
     sem_take(efs);
     do{ /* Read until we get a real object name */
-        res = lfs_dir_read(efs->fs, &dir->d, &info);
+#if CONFIG_LITTLEFS_USE_MTIME
+        mtime = -1;
+        attr_res = LFS_ERR_NOATTR;
+        res = esp_lfs_dir_read_attr(efs->fs, &dir->d, &info, ESP_LITTLEFS_ATTR_MTIME,
+                                    &mtime, sizeof(mtime), &attr_res);
+#else
+        res = esp_lfs_dir_read_attr(efs->fs, &dir->d, &info, 0, NULL, 0, NULL);
+#endif
     }while( res>0 && (strcmp(info.name, ".") == 0 || strcmp(info.name, "..") == 0));
+    if (res > 0) {
+        /* Cache the just-read entry so an immediate stat(dir/name) avoids rescanning the dir chain. */
+        dir->has_last_info = true;
+        dir->last_write_gen = efs->write_gen;
+        dir->last_type = info.type;
+        dir->last_size = info.size;
+#if CONFIG_LITTLEFS_USE_MTIME
+        dir->last_mtime = (attr_res == (lfs_ssize_t)sizeof(mtime)) ? mtime : (time_t)-1;
+#endif
+        strncpy(dir->last_name, info.name, sizeof(dir->last_name) - 1);
+        dir->last_name[sizeof(dir->last_name) - 1] = '\0';
+    } else {
+        dir->has_last_info = false;
+    }
     sem_give(efs);
     if (res < 0) {
         errno = lfs_errno_remap(res);
@@ -2798,6 +2899,7 @@ static void vfs_littlefs_seekdir(void* ctx, DIR* pdir, long offset) {
             return;
         }
         dir->offset = 0;
+        dir->has_last_info = false;
     }
 
     while(dir->offset < offset){
@@ -2813,8 +2915,27 @@ static void vfs_littlefs_seekdir(void* ctx, DIR* pdir, long offset) {
 static int vfs_littlefs_mkdir(void* ctx, const char* name, mode_t mode) {
     /* Note: mode is currently unused */
     esp_littlefs_t * efs = (esp_littlefs_t *)ctx;
+    struct lfs_info info;
     int res;
     ESP_LOGV(ESP_LITTLEFS_TAG, "mkdir \"%s\"", name);
+
+    if (efs->read_only) {
+        errno = EROFS;
+        return -1;
+    }
+
+    /* Probe read-only first so EEXIST/errors never stall on pre-write hooks or bump write_gen. */
+    sem_take(efs);
+    res = lfs_stat(efs->fs, name, &info);
+    sem_give(efs);
+    if (res == LFS_ERR_OK) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (res != LFS_ERR_NOENT) {
+        errno = lfs_errno_remap(res);
+        return -1;
+    }
 
     esp_littlefs_before_write(efs);
     sem_take(efs);
@@ -3038,6 +3159,7 @@ static int vfs_littlefs_utime(void *ctx, const char *path, const struct utimbuf 
     return ret;
 }
 
+#if CONFIG_LITTLEFS_MTIME_USE_NONCE || CONFIG_LITTLEFS_OPEN_DIR
 static time_t esp_littlefs_get_mtime_attr(esp_littlefs_t *efs, const char *path)
 {
     time_t t;
@@ -3056,6 +3178,7 @@ static time_t esp_littlefs_get_mtime_attr(esp_littlefs_t *efs, const char *path)
     }
     return t;
 }
+#endif
 #endif //CONFIG_LITTLEFS_USE_MTIME
 
 #if CONFIG_LITTLEFS_SPIFFS_COMPAT

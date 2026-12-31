@@ -7,6 +7,7 @@ This is a modified local copy; the manifest version denotes the upstream baselin
 An optional per-blockdev `lookahead_size` mount field avoids changing other volumes' Kconfig defaults.
 `lfs_fs_size_()` computes committed CTZ block counts directly from directory metadata (`lfs_ctz_index`) instead of reading file data blocks, with zero custom APIs and zero disk format changes.
 Optional blockdev pre-write hook (`esp_littlefs_blockdev_set_pre_write_cb`, invoked outside `efs->lock` on mutating VFS entry points only) and validated lookahead injection APIs (`esp_littlefs_blockdev_get_alloc_state`, `esp_littlefs_blockdev_inject_lookahead`) enable lock-free background lookahead pre-warming without modifying `lfs.c` or on-disk format.
+Internal single-traversal metadata helpers (`esp_lfs_stat_attr`, `esp_lfs_dir_read_attr`), an open-directory last-entry cache invalidated by `write_gen`, O(1) `lfs_file_size()` in `vfs_littlefs_fstat()`, and a read-only existence check in `vfs_littlefs_mkdir()` eliminate redundant directory metadata scans and avoid stalling read-only `EEXIST` probes on pre-write hooks.
 Upstream test apps/fixtures are omitted; whitespace is normalized.
 
 Selected by the BSP/storage manifests with same-repository `override_path` dependencies. Reapply patches and rerun storage tests/builds when upgrading.

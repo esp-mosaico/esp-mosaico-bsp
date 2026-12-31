@@ -83,7 +83,10 @@ typedef struct {
     esp_littlefs_pre_write_cb_t pre_write_cb;
     void                  *pre_write_ctx;
     uint32_t               pre_write_in_flight;
-    uint32_t               write_gen;
+#endif
+    uint32_t               write_gen;         /*!< Incremented on mutating VFS ops to invalidate snapshots */
+#ifdef CONFIG_VFS_SUPPORT_DIR
+    struct _vfs_littlefs_dir_t *dir_list;     /*!< Linked list of open directories for readdir->stat cache */
 #endif
 
 #ifdef CONFIG_LITTLEFS_MMAP_PARTITION
@@ -257,6 +260,13 @@ int littlefs_sdmmc_erase(const struct lfs_config *c, lfs_block_t block);
 int littlefs_sdmmc_sync(const struct lfs_config *c);
 
 #endif // CONFIG_LITTLEFS_SDMMC_SUPPORT
+
+int esp_lfs_stat_attr(lfs_t *lfs, const char *path, struct lfs_info *info,
+                      uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                      lfs_ssize_t *out_attr_res);
+int esp_lfs_dir_read_attr(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info,
+                          uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                          lfs_ssize_t *out_attr_res);
 
 #ifdef __cplusplus
 }
