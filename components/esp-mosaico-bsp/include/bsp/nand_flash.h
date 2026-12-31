@@ -64,6 +64,10 @@ esp_err_t bsp_nand_flash_get_info(nand_device_info_t *info);
 esp_err_t bsp_nand_flash_deinit(void);
 spi_nand_flash_device_t *bsp_nand_flash_get_handle(void);
 
+/** Register the outermost block device to sync before power-save or rail-off.
+ * Pass NULL before releasing the wrapper block device. No-op when BDL is disabled. */
+void bsp_nand_flash_set_sync_blockdev(esp_blockdev_handle_t device);
+
 /** Sync NAND and leave the bus idle (CS# high standby). No-op if not initialized. */
 esp_err_t bsp_nand_flash_enter_power_save(void);
 

@@ -24,6 +24,9 @@ esp_err_t bsp_power_init(void);
  */
 esp_err_t bsp_power_set_vcc_3v3(bool on);
 
+/** Return true when the VCC_3V3 rail is currently enabled. */
+bool bsp_power_is_vcc_3v3_on(void);
+
 /** Control the v1.0 codec rail. This is a no-op on v1.2, where the codec rail is not GPIO-controlled. */
 esp_err_t bsp_power_set_codec_3v3(bool on);
 

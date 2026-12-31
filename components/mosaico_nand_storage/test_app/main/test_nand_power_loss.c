@@ -617,14 +617,15 @@ static bool cleanup_dtree_dir(const char *dir_path, int depth, uint32_t *removed
     return ok;
 }
 
-static bool plr_verify_volume(uint8_t *actual_buf, uint8_t *expected_buf, plr_verify_ctx_t *vctx, bool full_ballast)
+static bool plr_verify_volume(uint8_t *actual_buf, uint8_t *expected_buf, plr_verify_ctx_t *vctx, bool full_ballast,
+                              const mosaico_nand_storage_config_t *mount_cfg)
 {
     memset(vctx, 0, sizeof(*vctx));
     printf("PLR_BOOT reset_reason=%d uptime_ms=%" PRId64 "\n",
            (int)esp_reset_reason(), esp_timer_get_time() / 1000);
     fflush(stdout);
 
-    esp_err_t mnt = mosaico_nand_storage_mount(NULL);
+    esp_err_t mnt = mosaico_nand_storage_mount(mount_cfg);
     esp_err_t serr = mosaico_nand_storage_error();
     mosaico_nand_storage_recoverability_t recov = mosaico_nand_storage_recoverability();
     printf("PLR_MOUNT err=0x%x storage_err=0x%x recov=%d\n", (unsigned)mnt, (unsigned)serr, (int)recov);
@@ -1131,7 +1132,22 @@ static bool run_dtree_cycle(uint32_t seq, uint8_t *buf)
     return true;
 }
 
-TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructive][plr_run]")
+typedef struct {
+    const char *name;
+    uint32_t clock_hz;
+    spi_nand_flash_io_mode_t io_mode;
+    bool poll_short;
+    size_t read_cache_bytes;
+} plr_fw_profile_t;
+
+static const plr_fw_profile_t s_fw_profiles[] = {
+    {"qio80_c128_poll", 80000000U, SPI_NAND_IO_MODE_QIO,  true,  128U * 1024U},
+    {"sio20_c0_irq",    20000000U, SPI_NAND_IO_MODE_SIO,  false, 0U},
+    {"dout40_c16_poll", 40000000U, SPI_NAND_IO_MODE_DOUT, true,  16U * 1024U},
+    {"qout80_c0_irq",   80000000U, SPI_NAND_IO_MODE_QOUT, false, 0U},
+};
+
+static void plr_run_session(const mosaico_nand_storage_config_t *mount_cfg)
 {
     uint8_t *actual_buf = heap_caps_malloc(PLR_CHUNK, MALLOC_CAP_8BIT);
     uint8_t *expected_buf = heap_caps_malloc(PLR_CHUNK, MALLOC_CAP_8BIT);
@@ -1140,9 +1156,10 @@ TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructiv
     TEST_ASSERT_NOT_NULL(expected_buf);
     TEST_ASSERT_NOT_NULL(vctx);
 
-    bool verified = plr_verify_volume(actual_buf, expected_buf, vctx, false);
+    bool verified = plr_verify_volume(actual_buf, expected_buf, vctx, false, mount_cfg);
 
     bool recover_only = false;
+    bool rogue_restart = false;
     char cmd[32];
     for (;;) {
         plr_read_command(cmd, sizeof(cmd));
@@ -1158,6 +1175,10 @@ TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructiv
             recover_only = true;
             break;
         }
+        if (strcmp(cmd, "ROGUE_RESTART") == 0) {
+            rogue_restart = true;
+            break;
+        }
         if (strcmp(cmd, "GO") == 0) {
             break;
         }
@@ -1169,6 +1190,19 @@ TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructiv
         free(expected_buf); expected_buf = NULL;
         free(vctx); vctx = NULL;
         TEST_FAIL_MESSAGE("GO/RECOVER failed verification or cleanup");
+    }
+
+    if (rogue_restart) {
+        TEST_ESP_OK(mosaico_nand_storage_unmount());
+        free(actual_buf); actual_buf = NULL;
+        free(expected_buf); expected_buf = NULL;
+        free(vctx); vctx = NULL;
+        printf("PLR_ROGUE_RESTART\n");
+        fflush(stdout);
+        esp_rom_delay_us(4000);
+        TEST_ESP_OK(nand_test_pollute_registers(true, true));
+        esp_restart();
+        return;
     }
 
     if (recover_only) {
@@ -1470,6 +1504,47 @@ TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructiv
     TEST_FAIL_MESSAGE("Power-loss workload aborted due to runtime storage error");
 }
 
+TEST_CASE("P0 power-loss cycle run", "[nand][reliability][p0][manual][destructive][plr_run]")
+{
+    plr_run_session(NULL);
+}
+
+TEST_CASE("P0 cross-firmware warm-reset cycle run", "[nand][reliability][p0][manual][destructive][plr_fw_run]")
+{
+    printf("PLR_FW_PROMPT\n");
+    fflush(stdout);
+
+    char cmd[48];
+    unsigned profile_id = 0;
+    unsigned pollute = 0;
+    for (;;) {
+        plr_read_command(cmd, sizeof(cmd));
+        if (strcmp(cmd, "STOP") == 0) return;
+        if (sscanf(cmd, "PROFILE %u %u", &profile_id, &pollute) == 2 &&
+            profile_id < (sizeof(s_fw_profiles) / sizeof(s_fw_profiles[0]))) {
+            break;
+        }
+    }
+
+    const plr_fw_profile_t *p = &s_fw_profiles[profile_id];
+    if (pollute) {
+        TEST_ESP_OK(nand_test_pollute_registers(true, true));
+    }
+
+    mosaico_nand_storage_config_t cfg = MOSAICO_NAND_STORAGE_DEFAULT_CONFIG();
+    cfg.flash.clock_speed_hz = (int)p->clock_hz;
+    cfg.flash.io_mode = p->io_mode;
+    cfg.flash.poll_short_commands = p->poll_short;
+    cfg.read_cache_bytes = p->read_cache_bytes;
+
+    printf("PLR_PROFILE id=%u name=%s clk_mhz=%" PRIu32 " io_mode=%d poll=%d cache_kib=%zu polluted=%u\n",
+           profile_id, p->name, p->clock_hz / 1000000U, (int)p->io_mode,
+           p->poll_short ? 1 : 0, p->read_cache_bytes / 1024U, pollute ? 1U : 0U);
+    fflush(stdout);
+
+    plr_run_session(&cfg);
+}
+
 TEST_CASE("P0 power-loss cycle verify", "[nand][reliability][p0][manual][plr_verify]")
 {
     uint8_t *actual_buf = heap_caps_malloc(PLR_CHUNK, MALLOC_CAP_8BIT);
@@ -1479,7 +1554,7 @@ TEST_CASE("P0 power-loss cycle verify", "[nand][reliability][p0][manual][plr_ver
     TEST_ASSERT_NOT_NULL(expected_buf);
     TEST_ASSERT_NOT_NULL(vctx);
 
-    bool verified = plr_verify_volume(actual_buf, expected_buf, vctx, true);
+    bool verified = plr_verify_volume(actual_buf, expected_buf, vctx, true, NULL);
     if (!verified || !plr_cleanup_volume(vctx)) {
         (void)mosaico_nand_storage_unmount();
         free(actual_buf); actual_buf = NULL;

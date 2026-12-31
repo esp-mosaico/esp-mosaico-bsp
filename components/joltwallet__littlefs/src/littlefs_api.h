@@ -47,13 +47,14 @@ typedef struct _vfs_littlefs_file_t {
 
     /* Allocate all other necessary buffers */
     struct lfs_file_config lfs_file_config;
-    uint8_t lfs_buffer[CONFIG_LITTLEFS_CACHE_SIZE];
+    uint8_t *lfs_buffer;
 #if ESP_LITTLEFS_ATTR_COUNT
     struct lfs_attr lfs_attr[ESP_LITTLEFS_ATTR_COUNT];
     time_t lfs_attr_time_buffer;
 #endif
 
     uint32_t hash;
+    bool pending_reclaim;
     struct _vfs_littlefs_file_t * next;       /*!< Pointer to next file in Singly Linked List */
 #ifndef CONFIG_LITTLEFS_USE_ONLY_HASH
     char     * path;
@@ -83,7 +84,13 @@ typedef struct {
     esp_littlefs_pre_write_cb_t pre_write_cb;
     void                  *pre_write_ctx;
     uint32_t               pre_write_in_flight;
-    uint32_t               write_gen;
+    esp_littlefs_pre_write_cb_t reclaim_cb;
+    void                  *reclaim_ctx;
+    uint32_t               reclaim_in_flight;
+#endif
+    uint32_t               write_gen;         /*!< Incremented on mutating VFS ops to invalidate snapshots */
+#ifdef CONFIG_VFS_SUPPORT_DIR
+    struct _vfs_littlefs_dir_t *dir_list;     /*!< Linked list of open directories for readdir->stat cache */
 #endif
 
 #ifdef CONFIG_LITTLEFS_MMAP_PARTITION
@@ -257,6 +264,13 @@ int littlefs_sdmmc_erase(const struct lfs_config *c, lfs_block_t block);
 int littlefs_sdmmc_sync(const struct lfs_config *c);
 
 #endif // CONFIG_LITTLEFS_SDMMC_SUPPORT
+
+int esp_lfs_stat_attr(lfs_t *lfs, const char *path, struct lfs_info *info,
+                      uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                      lfs_ssize_t *out_attr_res);
+int esp_lfs_dir_read_attr(lfs_t *lfs, lfs_dir_t *dir, struct lfs_info *info,
+                          uint8_t attr_type, void *attr_buf, lfs_size_t attr_size,
+                          lfs_ssize_t *out_attr_res);
 
 #ifdef __cplusplus
 }

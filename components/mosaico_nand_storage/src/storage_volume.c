@@ -79,7 +79,7 @@ esp_err_t storage_volume_size(esp_blockdev_handle_t source, uint64_t *bytes)
     };
     const uint8_t prev_ro = source->device_flags.read_only;
     source->device_flags.read_only = 1;
-    lfs_t fs;
+    lfs_t fs = {0};
     int result = lfs_mount(&fs, &config);
     if (result) {
         source->device_flags.read_only = prev_ro;

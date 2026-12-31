@@ -47,6 +47,8 @@ esp_err_t nand_onfi_read_parameter_page(spi_nand_flash_device_t *handle, uint8_t
     if (ret != ESP_OK) {
         return ret;
     }
+    /* Never preserve a stale OTP_EN left over from a warm reset mid-probe. */
+    orig_config &= (uint8_t)~REG_CONFIG_OTP_EN;
 
     uint8_t new_config = (uint8_t)(orig_config | REG_CONFIG_OTP_EN);
     ret = spi_nand_write_register(handle, REG_CONFIG, new_config);

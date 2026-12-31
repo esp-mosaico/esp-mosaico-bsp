@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "bsp/nand_flash.h"
+#include "dhara/map.h"
+#include "esp_heap_caps.h"
 #include "esp_nand_blockdev.h"
 #include "esp_rom_sys.h"
 #include "mosaico_nand_storage.h"
@@ -244,6 +246,9 @@ esp_err_t __wrap_spi_nand_program_execute(spi_nand_flash_device_t *handle, uint3
     return ret;
 }
 
+void nand_copy_fault_cleanup(void);
+static void ram_nand_cleanup(void);
+
 void nand_copy_fault_cleanup(void)
 {
     memset(&s_fault, 0, sizeof(s_fault));
@@ -251,6 +256,7 @@ void nand_copy_fault_cleanup(void)
         (void)s_device->ops->release(s_device);
         s_device = NULL;
     }
+    ram_nand_cleanup();
 }
 
 /* Opens the Dhara block device with an empty map and starts recording. */
@@ -683,4 +689,554 @@ TEST_CASE("P0 init waits for busy NAND and recovers via soft reset or page read"
     TEST_ASSERT_NOT_NULL(s_device);
     TEST_ESP_OK(bsp_nand_flash_get_info(&info));
     nand_copy_fault_cleanup();
+}
+
+/* ---- Virtual PSRAM NAND for deterministic Dhara metadata/resume regression tests ---- */
+
+#define RAM_NAND_LOG2_PAGE  11U
+#define RAM_NAND_PAGE_SIZE  (1U << RAM_NAND_LOG2_PAGE)
+#define RAM_NAND_LOG2_PPB   6U
+#define RAM_NAND_PPB        (1U << RAM_NAND_LOG2_PPB)
+#define RAM_NAND_BLOCKS     16U
+#define RAM_NAND_PAGES      (RAM_NAND_BLOCKS * RAM_NAND_PPB)
+#define RAM_NAND_META_SLOTS 8U
+
+int __real_dhara_nand_prog(const struct dhara_nand *n, dhara_page_t p, const uint8_t *data, dhara_error_t *err);
+int __real_dhara_nand_copy(const struct dhara_nand *n, dhara_page_t src, dhara_page_t dst, dhara_error_t *err);
+int __real_dhara_nand_erase(const struct dhara_nand *n, dhara_block_t b, dhara_error_t *err);
+int __real_dhara_nand_is_bad(const struct dhara_nand *n, dhara_block_t b);
+int __real_dhara_nand_is_free(const struct dhara_nand *n, dhara_page_t p);
+void __real_dhara_nand_mark_bad(const struct dhara_nand *n, dhara_block_t b);
+
+typedef struct {
+    struct dhara_nand nand;
+    uint8_t *pages;
+    uint8_t *page_used;
+    uint8_t *jbuf;
+    uint8_t *data;
+    uint8_t *ref;
+    dhara_page_t *meta_tags;
+    uint8_t *meta_pages;
+    uint16_t *l2p;
+    uint8_t bad[RAM_NAND_BLOCKS];
+    bool corrupt_next_cp_read;
+    dhara_page_t corrupt_cp_page;
+    bool oob_read_seen;
+    uint32_t double_programs;
+} ram_nand_t;
+
+static ram_nand_t s_ram;
+
+static void ram_nand_cleanup(void)
+{
+    nand_test_set_dhara_read_hook(NULL, NULL);
+    free(s_ram.l2p);
+    s_ram.l2p = NULL;
+    free(s_ram.meta_pages);
+    s_ram.meta_pages = NULL;
+    free(s_ram.meta_tags);
+    s_ram.meta_tags = NULL;
+    free(s_ram.ref);
+    s_ram.ref = NULL;
+    free(s_ram.data);
+    s_ram.data = NULL;
+    free(s_ram.jbuf);
+    s_ram.jbuf = NULL;
+    free(s_ram.page_used);
+    s_ram.page_used = NULL;
+    free(s_ram.pages);
+    s_ram.pages = NULL;
+    memset(&s_ram, 0, sizeof(s_ram));
+}
+
+static int ram_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, size_t length,
+                         uint8_t *data, dhara_error_t *err)
+{
+    (void)n;
+    if (p >= RAM_NAND_PAGES || offset > RAM_NAND_PAGE_SIZE || length > RAM_NAND_PAGE_SIZE - offset) {
+        s_ram.oob_read_seen = true;
+        dhara_set_error(err, DHARA_E_NONE);
+        return -1;
+    }
+    if (s_ram.corrupt_next_cp_read && p == s_ram.corrupt_cp_page) {
+        s_ram.corrupt_next_cp_read = false;
+        /* Poison with the exact pattern ("0123456789ABCDEF[") that produces alt=0x5b464544 ("DEF["). */
+        static const char pat[] = "0123456789ABCDEF[";
+        for (size_t i = 0; i < length; ++i) {
+            data[i] = (uint8_t)pat[(offset + i) % (sizeof(pat) - 1U)];
+        }
+        return 0;
+    }
+    memcpy(data, s_ram.pages + ((size_t)p * RAM_NAND_PAGE_SIZE) + offset, length);
+    return 0;
+}
+
+int __wrap_dhara_nand_prog(const struct dhara_nand *n, dhara_page_t p, const uint8_t *data, dhara_error_t *err)
+{
+    if (n != &s_ram.nand) {
+        return __real_dhara_nand_prog(n, p, data, err);
+    }
+    if (p >= RAM_NAND_PAGES) {
+        dhara_set_error(err, DHARA_E_NONE);
+        return -1;
+    }
+    if (s_ram.page_used[p]) {
+        ++s_ram.double_programs;
+    }
+    uint8_t *dst = s_ram.pages + ((size_t)p * RAM_NAND_PAGE_SIZE);
+    for (size_t i = 0; i < RAM_NAND_PAGE_SIZE; ++i) {
+        dst[i] &= data[i];
+    }
+    s_ram.page_used[p] = 1U;
+    return 0;
+}
+
+int __wrap_dhara_nand_copy(const struct dhara_nand *n, dhara_page_t src, dhara_page_t dst, dhara_error_t *err)
+{
+    if (n != &s_ram.nand) {
+        return __real_dhara_nand_copy(n, src, dst, err);
+    }
+    if (src >= RAM_NAND_PAGES || dst >= RAM_NAND_PAGES) {
+        dhara_set_error(err, DHARA_E_NONE);
+        return -1;
+    }
+    if (s_ram.page_used[dst]) {
+        ++s_ram.double_programs;
+    }
+    const uint8_t *sbuf = s_ram.pages + ((size_t)src * RAM_NAND_PAGE_SIZE);
+    uint8_t *dbuf = s_ram.pages + ((size_t)dst * RAM_NAND_PAGE_SIZE);
+    for (size_t i = 0; i < RAM_NAND_PAGE_SIZE; ++i) {
+        dbuf[i] &= sbuf[i];
+    }
+    s_ram.page_used[dst] = 1U;
+    return 0;
+}
+
+int __wrap_dhara_nand_erase(const struct dhara_nand *n, dhara_block_t b, dhara_error_t *err)
+{
+    if (n != &s_ram.nand) {
+        return __real_dhara_nand_erase(n, b, err);
+    }
+    if (b >= RAM_NAND_BLOCKS) {
+        dhara_set_error(err, DHARA_E_NONE);
+        return -1;
+    }
+    memset(s_ram.pages + ((size_t)b * RAM_NAND_PPB * RAM_NAND_PAGE_SIZE), 0xFF, RAM_NAND_PPB * RAM_NAND_PAGE_SIZE);
+    memset(s_ram.page_used + ((size_t)b * RAM_NAND_PPB), 0, RAM_NAND_PPB);
+    return 0;
+}
+
+int __wrap_dhara_nand_is_bad(const struct dhara_nand *n, dhara_block_t b)
+{
+    if (n != &s_ram.nand) {
+        return __real_dhara_nand_is_bad(n, b);
+    }
+    return (b < RAM_NAND_BLOCKS) ? s_ram.bad[b] : 1;
+}
+
+int __wrap_dhara_nand_is_free(const struct dhara_nand *n, dhara_page_t p)
+{
+    if (n != &s_ram.nand) {
+        return __real_dhara_nand_is_free(n, p);
+    }
+    return (p < RAM_NAND_PAGES) && !s_ram.page_used[p];
+}
+
+void __wrap_dhara_nand_mark_bad(const struct dhara_nand *n, dhara_block_t b)
+{
+    if (n != &s_ram.nand) {
+        __real_dhara_nand_mark_bad(n, b);
+        return;
+    }
+    if (b < RAM_NAND_BLOCKS) {
+        s_ram.bad[b] = 1U;
+    }
+}
+
+static void ram_nand_fill_sector(uint8_t *buf, dhara_sector_t sec)
+{
+    nand_test_fill_random(buf, RAM_NAND_PAGE_SIZE, 0xD1A20000U + sec);
+}
+
+static void ram_nand_attach_caches(struct dhara_map *map, dhara_page_t *meta_tags,
+                                   uint8_t *meta_pages, uint16_t *l2p)
+{
+    dhara_journal_set_meta_cache(&map->journal, meta_tags, meta_pages, RAM_NAND_META_SLOTS);
+    dhara_map_set_l2p_cache(map, l2p, RAM_NAND_PAGES, 2U);
+}
+
+static void advance_journal_to_block(struct dhara_map *m, dhara_block_t target_blk)
+{
+    uint8_t root_meta[DHARA_META_SIZE];
+    dhara_error_t err = DHARA_E_NONE;
+    const dhara_page_t target_head = (target_blk << RAM_NAND_LOG2_PPB) + (1U << m->journal.log2_ppc);
+    while (m->journal.head != target_head) {
+        const dhara_page_t root = dhara_journal_root(&m->journal);
+        TEST_ASSERT_NOT_EQUAL_UINT32(DHARA_PAGE_NONE, root);
+        TEST_ASSERT_EQUAL(0, dhara_journal_read_meta(&m->journal, root, root_meta, &err));
+        TEST_ASSERT_EQUAL(0, dhara_journal_copy(&m->journal, root, root_meta, &err));
+    }
+    TEST_ASSERT_TRUE(dhara_journal_is_clean(&m->journal));
+}
+
+static void ram_nand_reset_media(void)
+{
+    memset(s_ram.pages, 0xFF, (size_t)RAM_NAND_PAGES * RAM_NAND_PAGE_SIZE);
+    memset(s_ram.page_used, 0, RAM_NAND_PAGES);
+    memset(s_ram.bad, 0, sizeof(s_ram.bad));
+    s_ram.corrupt_next_cp_read = false;
+    s_ram.oob_read_seen = false;
+    s_ram.double_programs = 0;
+}
+
+static void fill_group_to_block_end(struct dhara_map *m, dhara_block_t blk, dhara_page_t stop_head)
+{
+    uint8_t root_meta[DHARA_META_SIZE];
+    dhara_error_t err = DHARA_E_NONE;
+    while (m->journal.head < stop_head && (m->journal.head >> RAM_NAND_LOG2_PPB) == blk) {
+        const dhara_page_t root = dhara_journal_root(&m->journal);
+        TEST_ASSERT_NOT_EQUAL_UINT32(DHARA_PAGE_NONE, root);
+        TEST_ASSERT_EQUAL(0, dhara_journal_read_meta(&m->journal, root, root_meta, &err));
+        TEST_ASSERT_EQUAL(0, dhara_journal_copy(&m->journal, root, root_meta, &err));
+    }
+    TEST_ASSERT_TRUE(dhara_journal_is_clean(&m->journal));
+}
+
+TEST_CASE("P0 dhara rejects corrupt metapages and preserves tail on full resume", "[nand][storage][p0][auto]")
+{
+    ram_nand_cleanup();
+    s_ram.nand.log2_page_size = RAM_NAND_LOG2_PAGE;
+    s_ram.nand.log2_ppb = RAM_NAND_LOG2_PPB;
+    s_ram.nand.num_blocks = RAM_NAND_BLOCKS;
+    s_ram.pages = heap_caps_malloc((size_t)RAM_NAND_PAGES * RAM_NAND_PAGE_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_ram.page_used = heap_caps_calloc(RAM_NAND_PAGES, 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_ram.jbuf = heap_caps_malloc(RAM_NAND_PAGE_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_ram.data = heap_caps_malloc(RAM_NAND_PAGE_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_ram.ref = heap_caps_malloc(RAM_NAND_PAGE_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_ram.meta_tags = heap_caps_malloc(RAM_NAND_META_SLOTS * sizeof(dhara_page_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_ram.meta_pages = heap_caps_malloc(RAM_NAND_META_SLOTS * RAM_NAND_PAGE_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_ram.l2p = heap_caps_malloc(RAM_NAND_PAGES * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    TEST_ASSERT_NOT_NULL(s_ram.pages);
+    TEST_ASSERT_NOT_NULL(s_ram.page_used);
+    TEST_ASSERT_NOT_NULL(s_ram.jbuf);
+    TEST_ASSERT_NOT_NULL(s_ram.data);
+    TEST_ASSERT_NOT_NULL(s_ram.ref);
+    TEST_ASSERT_NOT_NULL(s_ram.meta_tags);
+    TEST_ASSERT_NOT_NULL(s_ram.meta_pages);
+    TEST_ASSERT_NOT_NULL(s_ram.l2p);
+
+    uint8_t *jbuf = s_ram.jbuf;
+    uint8_t *data = s_ram.data;
+    uint8_t *ref = s_ram.ref;
+    dhara_page_t *meta_tags = s_ram.meta_tags;
+    uint8_t *meta_pages = s_ram.meta_pages;
+    uint16_t *l2p = s_ram.l2p;
+
+    ram_nand_reset_media();
+    nand_test_set_dhara_read_hook(&s_ram.nand, ram_nand_read);
+
+    struct dhara_map map = {0};
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+
+    dhara_error_t err = DHARA_E_NONE;
+    const dhara_sector_t cap = dhara_map_capacity(&map);
+    TEST_ASSERT_TRUE(cap > 128U);
+    for (dhara_sector_t s = 0; s < 120U; ++s) {
+        ram_nand_fill_sector(data, s);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, s, data, &err));
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+
+    /* Case 1: transient non-"Dha" checkpoint read must return E_CORRUPT_MAP and never poison meta_cache. */
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    TEST_ASSERT_EQUAL(0, dhara_map_resume(&map, &err));
+    const dhara_page_t root = dhara_journal_root(&map.journal);
+    const dhara_page_t root_cp = root | ((1U << map.journal.log2_ppc) - 1U);
+    s_ram.corrupt_cp_page = root_cp;
+    s_ram.corrupt_next_cp_read = true;
+    s_ram.oob_read_seen = false;
+
+    dhara_page_t loc = DHARA_PAGE_NONE;
+    TEST_ASSERT_EQUAL(-1, dhara_map_find(&map, 1U, &loc, &err));
+    TEST_ASSERT_EQUAL(DHARA_E_CORRUPT_MAP, err);
+    TEST_ASSERT_FALSE(s_ram.corrupt_next_cp_read);
+    TEST_ASSERT_FALSE(s_ram.oob_read_seen);
+
+    /* Uncached fallback path must also reject non-"Dha" checkpoint magic. */
+    dhara_journal_set_meta_cache(&map.journal, NULL, NULL, 0);
+    s_ram.corrupt_next_cp_read = true;
+    TEST_ASSERT_EQUAL(-1, dhara_map_find(&map, 1U, &loc, &err));
+    TEST_ASSERT_EQUAL(DHARA_E_CORRUPT_MAP, err);
+    TEST_ASSERT_FALSE(s_ram.corrupt_next_cp_read);
+    TEST_ASSERT_FALSE(s_ram.oob_read_seen);
+    dhara_journal_set_meta_cache(&map.journal, meta_tags, meta_pages, RAM_NAND_META_SLOTS);
+
+    /* Same check for trim path. */
+    s_ram.corrupt_next_cp_read = true;
+    TEST_ASSERT_EQUAL(-1, dhara_map_trim(&map, 1U, &err));
+    TEST_ASSERT_EQUAL(DHARA_E_CORRUPT_MAP, err);
+    TEST_ASSERT_FALSE(s_ram.oob_read_seen);
+
+    /* Once reads return valid flash data, meta_cache is clean and lookup immediately succeeds. */
+    TEST_ASSERT_EQUAL(0, dhara_map_find(&map, 1U, &loc, &err));
+    TEST_ASSERT_EQUAL(0, dhara_map_read(&map, 1U, data, &err));
+    ram_nand_fill_sector(ref, 1U);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(ref, data, RAM_NAND_PAGE_SIZE);
+
+    /* Case 2: invalid-magic checkpoint page at tail is safely skipped by raw_gc and refresh_block. */
+    const dhara_page_t tail_before = map.journal.tail;
+    const dhara_page_t tail_cp = tail_before | ((1U << map.journal.log2_ppc) - 1U);
+    const dhara_block_t tail_blk = tail_before >> RAM_NAND_LOG2_PPB;
+    dhara_journal_set_meta_cache(&map.journal, meta_tags, meta_pages, RAM_NAND_META_SLOTS);
+    s_ram.corrupt_cp_page = tail_cp;
+    s_ram.corrupt_next_cp_read = true;
+    TEST_ASSERT_EQUAL(0, dhara_map_gc(&map, &err));
+    TEST_ASSERT_FALSE(s_ram.corrupt_next_cp_read);
+    dhara_journal_set_meta_cache(&map.journal, meta_tags, meta_pages, RAM_NAND_META_SLOTS);
+    s_ram.corrupt_cp_page = tail_cp;
+    s_ram.corrupt_next_cp_read = true;
+    TEST_ASSERT_EQUAL(0, dhara_map_refresh_block(&map, tail_blk, &err));
+    TEST_ASSERT_FALSE(s_ram.corrupt_next_cp_read);
+
+    /* Case 3a: last = 15 directly adjacent to tail_blk = 0 must never skip tail on resume. */
+    const dhara_sector_t live_sectors = 120U;
+    ram_nand_reset_media();
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    for (dhara_sector_t s = 0; s < live_sectors; ++s) {
+        ram_nand_fill_sector(data, s);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, s, data, &err));
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.journal.tail);
+    advance_journal_to_block(&map, 15U);
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    TEST_ASSERT_EQUAL(0, dhara_map_resume(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.journal.tail);
+    TEST_ASSERT_EQUAL_UINT32(15U * RAM_NAND_PPB + 16U, map.journal.head);
+    for (dhara_sector_t s = 0; s < live_sectors; ++s) {
+        TEST_ASSERT_EQUAL(0, dhara_map_read(&map, s, data, &err));
+        ram_nand_fill_sector(ref, s);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(ref, data, RAM_NAND_PAGE_SIZE);
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_gc(&map, &err));
+
+    /* Case 3b: last = 14 with bad block 15 before tail_blk = 0 must preserve tail and stay usable. */
+    ram_nand_reset_media();
+    s_ram.bad[15] = 1U;
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    for (dhara_sector_t s = 0; s < live_sectors; ++s) {
+        ram_nand_fill_sector(data, s);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, s, data, &err));
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.journal.tail);
+    advance_journal_to_block(&map, 14U);
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    TEST_ASSERT_EQUAL(0, dhara_map_resume(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.journal.tail);
+    TEST_ASSERT_EQUAL_UINT32(14U * RAM_NAND_PPB + 16U, map.journal.head);
+    for (dhara_sector_t s = 0; s < live_sectors; ++s) {
+        TEST_ASSERT_EQUAL(0, dhara_map_read(&map, s, data, &err));
+        ram_nand_fill_sector(ref, s);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(ref, data, RAM_NAND_PAGE_SIZE);
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_gc(&map, &err));
+
+    /* Case 3c: full block 15 with torn last group parks head at 1023; write unparks via auto_gc without double program. */
+    const dhara_sector_t park_sectors = 60U;
+    ram_nand_reset_media();
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    for (dhara_sector_t s = 0; s < park_sectors; ++s) {
+        ram_nand_fill_sector(data, s);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, s, data, &err));
+    }
+    /* Overwrite all sectors so block 0 is obsolete while tail_sync remains at 0. */
+    for (dhara_sector_t s = 0; s < park_sectors; ++s) {
+        ram_nand_fill_sector(data, s + 1000U);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, s, data, &err));
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.journal.tail);
+    advance_journal_to_block(&map, 15U);
+    fill_group_to_block_end(&map, 15U, 15U * RAM_NAND_PPB + 48U);
+    /* Inject torn final checkpoint page 1023. */
+    s_ram.pages[(size_t)(RAM_NAND_PAGES - 1U) * RAM_NAND_PAGE_SIZE] = 0xAAU;
+    s_ram.page_used[RAM_NAND_PAGES - 1U] = 1U;
+    s_ram.double_programs = 0;
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    TEST_ASSERT_EQUAL(0, dhara_map_resume(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.journal.tail);
+    TEST_ASSERT_EQUAL_UINT32(RAM_NAND_PAGES - 1U, map.journal.head);
+    TEST_ASSERT_TRUE((map.journal.flags & DHARA_JOURNAL_F_HEAD_PARKED) != 0);
+
+    ram_nand_fill_sector(data, 2000U);
+    TEST_ASSERT_EQUAL(0, dhara_map_write(&map, 0U, data, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, s_ram.double_programs);
+    TEST_ASSERT_FALSE((map.journal.flags & DHARA_JOURNAL_F_HEAD_PARKED) != 0);
+    TEST_ASSERT_EQUAL(0, dhara_map_read(&map, 0U, ref, &err));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(data, ref, RAM_NAND_PAGE_SIZE);
+    for (dhara_sector_t s = 1U; s < park_sectors; ++s) {
+        TEST_ASSERT_EQUAL(0, dhara_map_read(&map, s, data, &err));
+        ram_nand_fill_sector(ref, s + 1000U);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(ref, data, RAM_NAND_PAGE_SIZE);
+    }
+
+    /* Case 3d: committed root=1022 on block 15 with tail=0 must read cleanly and clear/sync with zero double programs. */
+    ram_nand_reset_media();
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    for (dhara_sector_t s = 0; s < park_sectors; ++s) {
+        ram_nand_fill_sector(data, s + 3000U);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, s, data, &err));
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.journal.tail);
+    advance_journal_to_block(&map, 15U);
+    fill_group_to_block_end(&map, 15U, 15U * RAM_NAND_PPB + 48U);
+    /* Mirror the committed group 2 checkpoint onto group 3 (root=1022, cp=1023). */
+    const dhara_page_t src_root = 15U * RAM_NAND_PPB + 46U;
+    const dhara_page_t src_cp = 15U * RAM_NAND_PPB + 47U;
+    memcpy(s_ram.pages + (size_t)(RAM_NAND_PAGES - 2U) * RAM_NAND_PAGE_SIZE,
+           s_ram.pages + (size_t)src_root * RAM_NAND_PAGE_SIZE, RAM_NAND_PAGE_SIZE);
+    memcpy(s_ram.pages + (size_t)(RAM_NAND_PAGES - 1U) * RAM_NAND_PAGE_SIZE,
+           s_ram.pages + (size_t)src_cp * RAM_NAND_PAGE_SIZE, RAM_NAND_PAGE_SIZE);
+    memset(s_ram.page_used + 15U * RAM_NAND_PPB + 48U, 1, 16U);
+    s_ram.double_programs = 0;
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    TEST_ASSERT_EQUAL(0, dhara_map_resume(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(RAM_NAND_PAGES - 2U, dhara_journal_root(&map.journal));
+    TEST_ASSERT_EQUAL_UINT32(RAM_NAND_PAGES - 1U, map.journal.head);
+    TEST_ASSERT_TRUE((map.journal.flags & DHARA_JOURNAL_F_HEAD_PARKED) != 0);
+    for (dhara_sector_t s = 0; s < park_sectors; ++s) {
+        TEST_ASSERT_EQUAL(0, dhara_map_read(&map, s, data, &err));
+        ram_nand_fill_sector(ref, s + 3000U);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(ref, data, RAM_NAND_PAGE_SIZE);
+    }
+    dhara_map_clear(&map);
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, s_ram.double_programs);
+
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    TEST_ASSERT_EQUAL(0, dhara_map_resume(&map, &err));
+    TEST_ASSERT_EQUAL_UINT32(0U, map.count);
+    TEST_ASSERT_FALSE((map.journal.flags & DHARA_JOURNAL_F_HEAD_PARKED) != 0);
+
+    /* Case 4: bb_current >= num_blocks must clamp journal capacity to 0 instead of underflowing. */
+    map.journal.bb_current = RAM_NAND_BLOCKS;
+    TEST_ASSERT_EQUAL_UINT32(0U, dhara_journal_capacity(&map.journal));
+    map.journal.bb_current = RAM_NAND_BLOCKS + 5U;
+    TEST_ASSERT_EQUAL_UINT32(0U, dhara_journal_capacity(&map.journal));
+    map.journal.bb_current = 0;
+
+    /* Case 5: writing the final user page in block 15 while tail has left block 0 (tail_sync frozen) must commit cleanly. */
+    ram_nand_reset_media();
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    for (dhara_sector_t s = 0; s < 60U; ++s) {
+        ram_nand_fill_sector(data, s);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, s, data, &err));
+    }
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+    advance_journal_to_block(&map, 15U);
+    fill_group_to_block_end(&map, 15U, 15U * RAM_NAND_PPB + 48U);
+    uint8_t last_meta[DHARA_META_SIZE];
+    memset(last_meta, 0xFF, sizeof(last_meta));
+    for (dhara_page_t p = 0; p < 14U; ++p) {
+        ram_nand_fill_sector(data, 4000U + p);
+        TEST_ASSERT_EQUAL(0, dhara_journal_enqueue(&map.journal, data, last_meta, &err));
+    }
+    TEST_ASSERT_EQUAL_UINT32(RAM_NAND_PAGES - 2U, map.journal.head);
+    TEST_ASSERT_TRUE((map.journal.flags & DHARA_JOURNAL_F_DIRTY) != 0);
+    /* Move logical tail out of block 0 while tail_sync remains frozen in block 0;
+     * enqueue directly so prepare_head() evaluates j->tail for the checkpoint-committing page. */
+    map.journal.tail = RAM_NAND_PPB;
+    map.journal.tail_sync = 0;
+    ram_nand_fill_sector(data, 4014U);
+    TEST_ASSERT_EQUAL(0, dhara_journal_enqueue(&map.journal, data, last_meta, &err));
+    TEST_ASSERT_TRUE(dhara_journal_is_clean(&map.journal));
+    TEST_ASSERT_EQUAL_UINT32(RAM_NAND_PPB, map.journal.tail_sync);
+
+    /* Case 6: refreshing an active open block must relocate live pages to a different physical block. */
+    ram_nand_reset_media();
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    for (dhara_sector_t s = 0; s < 5U; ++s) {
+        ram_nand_fill_sector(data, 5000U + s);
+        TEST_ASSERT_EQUAL(0, dhara_map_write(&map, 5000U + s, data, &err));
+    }
+    const dhara_block_t open_blk = map.journal.head >> RAM_NAND_LOG2_PPB;
+    TEST_ASSERT_EQUAL(0, dhara_map_refresh_block(&map, open_blk, &err));
+    for (dhara_sector_t s = 0; s < 5U; ++s) {
+        dhara_page_t new_loc = DHARA_PAGE_NONE;
+        TEST_ASSERT_EQUAL(0, dhara_map_find(&map, 5000U + s, &new_loc, &err));
+        TEST_ASSERT_NOT_EQUAL_UINT32(open_blk, new_loc >> RAM_NAND_LOG2_PPB);
+        TEST_ASSERT_EQUAL(0, dhara_map_read(&map, 5000U + s, data, &err));
+        ram_nand_fill_sector(ref, 5000U + s);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(ref, data, RAM_NAND_PAGE_SIZE);
+    }
+
+    /* Case 7: dhara_journal_read_meta() must reject checkpoint-slot pages without reading media. */
+    s_ram.oob_read_seen = false;
+    err = DHARA_E_NONE;
+    TEST_ASSERT_EQUAL(-1, dhara_journal_read_meta(&map.journal, (1U << map.journal.log2_ppc) - 1U, last_meta, &err));
+    TEST_ASSERT_EQUAL(DHARA_E_CORRUPT_MAP, err);
+    TEST_ASSERT_FALSE(s_ram.oob_read_seen);
+
+    /* Case 8: draining the final user page before a parked checkpoint slot must land on head. */
+    map.journal.flags |= DHARA_JOURNAL_F_HEAD_PARKED;
+    map.journal.head = (3U << RAM_NAND_LOG2_PPB) - 1U;
+    map.journal.tail = map.journal.head - 1U;
+    map.journal.tail_sync = map.journal.tail;
+    map.journal.flags &= (uint8_t)~(DHARA_JOURNAL_F_DIRTY | DHARA_JOURNAL_F_RECOVERY);
+    dhara_journal_dequeue(&map.journal);
+    TEST_ASSERT_EQUAL_UINT32(map.journal.head, map.journal.tail);
+    TEST_ASSERT_EQUAL_UINT32(map.journal.head, map.journal.tail_sync);
+
+    /* Case 9: prepare_head() must refuse the last user page before a bad-block run reaches tail. */
+    ram_nand_reset_media();
+    memset(&map, 0, sizeof(map));
+    dhara_map_init(&map, &s_ram.nand, jbuf, 4);
+    ram_nand_attach_caches(&map, meta_tags, meta_pages, l2p);
+    ram_nand_fill_sector(data, 6000U);
+    TEST_ASSERT_EQUAL(0, dhara_map_write(&map, 6000U, data, &err));
+    TEST_ASSERT_EQUAL(0, dhara_map_sync(&map, &err));
+    s_ram.bad[1] = 1U;
+    map.journal.tail = 2U << RAM_NAND_LOG2_PPB;
+    map.journal.tail_sync = map.journal.tail;
+    map.journal.head = RAM_NAND_PPB - 2U;
+    err = DHARA_E_NONE;
+    TEST_ASSERT_EQUAL(-1, dhara_journal_enqueue(&map.journal, data, last_meta, &err));
+    TEST_ASSERT_EQUAL(DHARA_E_JOURNAL_FULL, err);
+    TEST_ASSERT_EQUAL_UINT32(RAM_NAND_PPB - 2U, map.journal.head);
+
+    ram_nand_cleanup();
 }

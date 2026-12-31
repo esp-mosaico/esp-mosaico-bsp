@@ -67,6 +67,7 @@ esp_err_t nand_test_raw_open(nand_test_raw_t *ctx, uint32_t clock_hz, spi_nand_f
 {
     if (!ctx || !clock_hz || clock_hz > 80000000U || s_active) return ESP_ERR_INVALID_ARG;
     memset(ctx, 0, sizeof(*ctx));
+    ESP_RETURN_ON_ERROR(bsp_power_set_vcc_3v3(true), "nand_test", "enable rail");
     bool quad = mode == SPI_NAND_IO_MODE_QIO || mode == SPI_NAND_IO_MODE_QOUT;
     if (!quad) {
         ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_HOLD), "nand_test", "release HOLD");
@@ -113,7 +114,114 @@ void nand_test_raw_close(nand_test_raw_t *ctx)
 
 void nand_test_cleanup(void)
 {
+    nand_test_set_dhara_read_hook(NULL, NULL);
+    nand_perf_probe_enable(false);
     if (s_active) nand_test_raw_close(s_active);
+}
+
+static esp_err_t pollute_xfer(spi_device_handle_t spi, uint8_t cmd, uint8_t addr_bits, uint32_t addr,
+                              const uint8_t *tx, uint8_t tx_len, uint8_t *rx, uint8_t rx_len)
+{
+    spi_transaction_ext_t t = {
+        .base = {
+            .flags = SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_DUMMY,
+            .cmd = cmd,
+            .addr = addr,
+            .length = (size_t)tx_len * 8U,
+            .rxlength = (size_t)rx_len * 8U,
+        },
+        .command_bits = 8,
+        .address_bits = addr_bits,
+        .dummy_bits = 0,
+    };
+    if (tx && tx_len) {
+        t.base.flags |= SPI_TRANS_USE_TXDATA;
+        memcpy(t.base.tx_data, tx, tx_len);
+    }
+    if (rx && rx_len) {
+        t.base.flags |= SPI_TRANS_USE_RXDATA;
+    }
+    esp_err_t err = spi_device_polling_transmit(spi, (spi_transaction_t *)&t);
+    if (err == ESP_OK && rx && rx_len) {
+        memcpy(rx, t.base.rx_data, rx_len);
+    }
+    return err;
+}
+
+esp_err_t nand_test_pollute_registers(bool flip_qe, bool start_read_busy)
+{
+    if (s_active) return ESP_ERR_INVALID_STATE;
+    ESP_RETURN_ON_ERROR(bsp_power_set_vcc_3v3(true), "nand_test", "enable rail for register pollute");
+    ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_HOLD), "nand_test", "release HOLD");
+    ESP_RETURN_ON_ERROR(configure_control_pin(BSP_NAND_WP), "nand_test", "release WP");
+
+    const spi_bus_config_t bus = {
+        .mosi_io_num = BSP_NAND_D,
+        .miso_io_num = BSP_NAND_Q,
+        .sclk_io_num = BSP_NAND_CLK,
+        .quadhd_io_num = GPIO_NUM_NC,
+        .quadwp_io_num = GPIO_NUM_NC,
+        .max_transfer_sz = 64,
+        .data_io_default_level = true,
+    };
+    esp_err_t init_err = spi_bus_initialize(BSP_NAND_SPI_HOST, &bus, SPI_DMA_CH_AUTO);
+    if (init_err != ESP_OK) {
+        (void)gpio_reset_pin(BSP_NAND_HOLD);
+        (void)gpio_reset_pin(BSP_NAND_WP);
+        return init_err;
+    }
+
+    spi_device_handle_t spi = NULL;
+    const spi_device_interface_config_t dev_cfg = {
+        .command_bits = 8,
+        .clock_speed_hz = 20000000,
+        .mode = 0,
+        .spics_io_num = BSP_NAND_CS,
+        .queue_size = 2,
+        .flags = SPI_DEVICE_HALFDUPLEX,
+    };
+    esp_err_t err = spi_bus_add_device(BSP_NAND_SPI_HOST, &dev_cfg, &spi);
+    if (err == ESP_OK) {
+        /* Wait briefly if a prior command is still running; never send 0xFF reset here. */
+        int64_t deadline = esp_timer_get_time() + NAND_TEST_READY_TIMEOUT_US;
+        uint8_t status = STAT_BUSY;
+        while ((status & STAT_BUSY) && esp_timer_get_time() < deadline) {
+            err = pollute_xfer(spi, CMD_READ_REGISTER, 8, REG_STATUS, NULL, 0, &status, 1);
+            if (err != ESP_OK) break;
+            if (status & STAT_BUSY) esp_rom_delay_us(10);
+        }
+        if (err == ESP_OK && (status & STAT_BUSY)) err = ESP_ERR_TIMEOUT;
+    }
+
+    uint8_t orig_cfg = 0;
+    if (err == ESP_OK) {
+        err = pollute_xfer(spi, CMD_READ_REGISTER, 8, REG_CONFIG, NULL, 0, &orig_cfg, 1);
+    }
+    if (err == ESP_OK) {
+        /* Dirty OTP_EN=1, ECC_EN=0, optionally flip QE; never touch OTP_PRT (bit 7). */
+        uint8_t dirty_cfg = (uint8_t)((orig_cfg | (1U << 6)) & ~(uint8_t)((1U << 4) | (1U << 7)));
+        if (flip_qe) dirty_cfg ^= 1U;
+        err = pollute_xfer(spi, CMD_SET_REGISTER, 8, REG_CONFIG, &dirty_cfg, 1, NULL, 0);
+    }
+    if (err == ESP_OK) {
+        uint8_t bp_all = 0x38U;
+        err = pollute_xfer(spi, CMD_SET_REGISTER, 8, REG_PROTECT, &bp_all, 1, NULL, 0);
+    }
+    if (err == ESP_OK && start_read_busy) {
+        /* Read-only page 0 load left in flight (OIP=1) across next init or software reset. */
+        err = pollute_xfer(spi, CMD_PAGE_READ, 24, 0U, NULL, 0, NULL, 0);
+    }
+
+    if (spi) {
+        (void)spi_bus_remove_device(spi);
+        spi = NULL;
+    }
+    (void)spi_bus_free(BSP_NAND_SPI_HOST);
+    (void)gpio_reset_pin(BSP_NAND_HOLD);
+    (void)gpio_reset_pin(BSP_NAND_WP);
+    (void)gpio_reset_pin(BSP_NAND_CS);
+    (void)gpio_pullup_en(BSP_NAND_CS);
+    return err;
 }
 
 esp_err_t nand_test_wait_ready(nand_test_raw_t *ctx, uint32_t timeout_us, uint8_t *status, uint32_t *elapsed_us)
@@ -297,9 +405,21 @@ int __wrap_dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p, uint
     return ret;
 }
 
+static const struct dhara_nand *s_dhara_read_target;
+static nand_test_dhara_read_hook_t s_dhara_read_hook;
+
+void nand_test_set_dhara_read_hook(const struct dhara_nand *target, nand_test_dhara_read_hook_t hook)
+{
+    s_dhara_read_target = target;
+    s_dhara_read_hook = hook;
+}
+
 int __wrap_dhara_nand_read(const struct dhara_nand *n, dhara_page_t p, size_t offset, size_t length,
                            uint8_t *data, dhara_error_t *err)
 {
+    if (s_dhara_read_hook && n == s_dhara_read_target) {
+        return s_dhara_read_hook(n, p, offset, length, data, err);
+    }
     if (!s_perf.enabled) return __real_dhara_nand_read(n, p, offset, length, data, err);
     int64_t t0 = esp_timer_get_time();
     int ret = __real_dhara_nand_read(n, p, offset, length, data, err);

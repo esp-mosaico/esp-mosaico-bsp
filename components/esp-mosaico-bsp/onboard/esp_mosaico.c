@@ -4,7 +4,10 @@
  */
 
 #include "bsp/esp_mosaico.h"
+#include <stdatomic.h>
 #include <stdint.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "driver/ledc.h"
 #include "esp_check.h"
 #include "esp_efuse.h"
@@ -13,6 +16,10 @@
 #include "esp_sleep.h"
 #include "soc/gpio_reg.h"
 #include "soc/soc.h"
+
+/* Internal hooks in onboard/nand_flash.c (called under s_power_mutex). */
+esp_err_t bsp_nand_flash_prepare_rail_off(void);
+void bsp_nand_flash_abort_rail_off(void);
 
 #define BSP_HW_VERSION(major, minor) ((uint16_t)(((uint16_t)(major) << 8) | ((uint16_t)(minor) & 0xFFU)))
 #define BSP_HW_VERSION_MAJOR(version) ((uint8_t)((version) >> 8))
@@ -23,12 +30,28 @@ static i2c_master_bus_handle_t s_i2c_bus;
 static bsp_board_variant_t s_variant = BSP_BOARD_VARIANT_V1_0;
 static bool s_variant_detected;
 static bool s_power_initialized;
-static bool s_vcc_3v3_on;
+static atomic_bool s_vcc_3v3_on;
+static portMUX_TYPE s_power_init_lock = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_power_mutex_buf;
+static SemaphoreHandle_t s_power_mutex;
 static bool s_led_initialized;
 static bool s_motor_initialized;
 #if CONFIG_BSP_MOTOR_ENABLE_PWM
 static bool s_motor_pwm_initialized;
 #endif
+
+static void isolate_nand_pads(void);
+
+static SemaphoreHandle_t get_power_mutex(void)
+{
+    taskENTER_CRITICAL(&s_power_init_lock);
+    if (s_power_mutex == NULL) {
+        s_power_mutex = xSemaphoreCreateMutexStatic(&s_power_mutex_buf);
+    }
+    SemaphoreHandle_t mutex = s_power_mutex;
+    taskEXIT_CRITICAL(&s_power_init_lock);
+    return mutex;
+}
 
 static esp_err_t detect_board_variant(void)
 {
@@ -152,7 +175,7 @@ i2c_master_bus_handle_t bsp_i2c_get_handle(void)
     return s_i2c_bus;
 }
 
-esp_err_t bsp_power_init(void)
+static esp_err_t power_init_locked(void)
 {
     if (s_power_initialized) {
         return ESP_OK;
@@ -184,12 +207,31 @@ esp_err_t bsp_power_init(void)
     }
     ESP_RETURN_ON_ERROR(gpio_hold_dis(BSP_POWER_SWITCH_GPIO), TAG,
                         "release shutdown GPIO hold failed");
-    s_vcc_3v3_on = vcc_level == BSP_POWER_VCC_3V3_ON_LEVEL;
+    const bool vcc_on = (vcc_level == BSP_POWER_VCC_3V3_ON_LEVEL);
+    atomic_store(&s_vcc_3v3_on, vcc_on);
+    if (!vcc_on) {
+        isolate_nand_pads();
+    }
     s_power_initialized = true;
     ESP_LOGI(TAG, "Power controls initialized: VCC_PW GPIO%d=%d(%s) CODEC_PW=%s PWR_SW GPIO%d=released(open-drain)",
              BSP_POWER_VCC_3V3_CTRL, vcc_level, vcc_adopted ? "adopted" : "default", is_v1_0() ? "GPIO56" : "always-on",
              BSP_POWER_SWITCH_GPIO);
     return ESP_OK;
+}
+
+esp_err_t bsp_power_init(void)
+{
+    SemaphoreHandle_t mutex = get_power_mutex();
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    esp_err_t ret = power_init_locked();
+    xSemaphoreGive(mutex);
+    return ret;
+}
+
+bool bsp_power_is_vcc_3v3_on(void)
+{
+    /* Lock-free so nand_flash.c can query rail state while holding s_lifecycle. */
+    return atomic_load(&s_vcc_3v3_on);
 }
 
 #if CONFIG_BSP_VCC_3V3_RAMP_MS > 0
@@ -250,24 +292,84 @@ static esp_err_t ramp_vcc_3v3_on(void)
 }
 #endif
 
+static void isolate_nand_pads(void)
+{
+    /* Float all SPI2 NAND pads once VCC_3V3 is off to prevent ESD diode back-powering. */
+    const gpio_num_t nand_pins[] = {
+        BSP_NAND_CLK,
+        BSP_NAND_D,
+        BSP_NAND_Q,
+        BSP_NAND_CS,
+        BSP_NAND_HOLD,
+        BSP_NAND_WP,
+    };
+    const gpio_config_t config = {
+        .mode = GPIO_MODE_DISABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    for (size_t i = 0; i < sizeof(nand_pins) / sizeof(nand_pins[0]); ++i) {
+        gpio_config_t pin_cfg = config;
+        pin_cfg.pin_bit_mask = BIT64(nand_pins[i]);
+        (void)gpio_reset_pin(nand_pins[i]);
+        (void)gpio_config(&pin_cfg);
+    }
+}
+
 esp_err_t bsp_power_set_vcc_3v3(bool on)
 {
-    ESP_RETURN_ON_ERROR(bsp_power_init(), TAG, "power init failed");
-    if (on == s_vcc_3v3_on) {
+    /* Strict lock order: s_power_mutex -> nand s_lifecycle. */
+    SemaphoreHandle_t mutex = get_power_mutex();
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    esp_err_t ret = power_init_locked();
+    if (ret != ESP_OK) {
+        xSemaphoreGive(mutex);
+        return ret;
+    }
+    if (on == atomic_load(&s_vcc_3v3_on)) {
+        xSemaphoreGive(mutex);
         return ESP_OK;
+    }
+    if (!on) {
+        /* Flush pending NAND writes and latch rail-off before cutting power. */
+        ret = bsp_nand_flash_prepare_rail_off();
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "prepare NAND rail-off failed: %s", esp_err_to_name(ret));
+            xSemaphoreGive(mutex);
+            return ret;
+        }
     }
 #if CONFIG_BSP_VCC_3V3_RAMP_MS > 0
     if (on) {
-        ESP_RETURN_ON_ERROR(ramp_vcc_3v3_on(), TAG, "ramp VCC_3V3 power up failed");
-        s_vcc_3v3_on = true;
+        ret = ramp_vcc_3v3_on();
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "ramp VCC_3V3 power up failed: %s", esp_err_to_name(ret));
+            xSemaphoreGive(mutex);
+            return ret;
+        }
+        atomic_store(&s_vcc_3v3_on, true);
+        xSemaphoreGive(mutex);
         ESP_LOGI(TAG, "VCC_3V3 power on: VCC_PW GPIO%d ramped to %d over %d ms",
                  BSP_POWER_VCC_3V3_CTRL, BSP_POWER_VCC_3V3_ON_LEVEL, CONFIG_BSP_VCC_3V3_RAMP_MS);
         return ESP_OK;
     }
 #endif
     const int level = on ? BSP_POWER_VCC_3V3_ON_LEVEL : BSP_POWER_VCC_3V3_OFF_LEVEL;
-    ESP_RETURN_ON_ERROR(gpio_set_level(BSP_POWER_VCC_3V3_CTRL, level), TAG, "set VCC_3V3 power failed");
-    s_vcc_3v3_on = on;
+    ret = gpio_set_level(BSP_POWER_VCC_3V3_CTRL, level);
+    if (ret != ESP_OK) {
+        if (!on) {
+            bsp_nand_flash_abort_rail_off();
+        }
+        ESP_LOGE(TAG, "set VCC_3V3 power failed: %s", esp_err_to_name(ret));
+        xSemaphoreGive(mutex);
+        return ret;
+    }
+    atomic_store(&s_vcc_3v3_on, on);
+    if (!on) {
+        isolate_nand_pads();
+    }
+    xSemaphoreGive(mutex);
     ESP_LOGI(TAG, "VCC_3V3 power %s: VCC_PW GPIO%d=%d", on ? "on" : "off",
              BSP_POWER_VCC_3V3_CTRL, level);
     return ESP_OK;
@@ -348,7 +450,7 @@ void bsp_power_enter_deep_sleep(void)
     ESP_ERROR_CHECK(bsp_power_init());
     /* Only talk to CO5300/NAND while VCC_3V3 is still up. Callers that cut the
      * rail first should invoke bsp_power_prepare_sleep() beforehand. */
-    if (s_vcc_3v3_on) {
+    if (atomic_load(&s_vcc_3v3_on)) {
         esp_err_t prep = bsp_power_prepare_sleep();
         if (prep != ESP_OK) {
             ESP_LOGW(TAG, "Sleep prepare returned %s; continuing into deep sleep",

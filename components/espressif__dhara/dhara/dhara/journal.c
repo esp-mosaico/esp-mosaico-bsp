@@ -172,7 +172,8 @@ static void clear_recovery(struct dhara_journal *j)
     j->recover_meta = DHARA_PAGE_NONE;
     j->flags &= ~(DHARA_JOURNAL_F_BAD_META |
                   DHARA_JOURNAL_F_RECOVERY |
-                  DHARA_JOURNAL_F_ENUM_DONE);
+                  DHARA_JOURNAL_F_ENUM_DONE |
+                  DHARA_JOURNAL_F_NEED_DUMP_META);
 }
 
 #define META_CACHE_WAYS 4U
@@ -315,6 +316,7 @@ static void reset_journal(struct dhara_journal *j)
 
     /* Empty metadata buffer */
     memset(j->page_buf, 0xff, 1 << j->nand->log2_page_size);
+    meta_cache_invalidate_all(j);
 }
 
 static void roll_stats(struct dhara_journal *j)
@@ -507,10 +509,18 @@ static int find_root(struct dhara_journal *j, dhara_page_t start,
         if (!dhara_nand_read(j->nand, p,
                              0, 1 << j->nand->log2_page_size,
                              j->page_buf, err) &&
-                (hdr_has_magic(j->page_buf)) &&
+                hdr_has_magic(j->page_buf) &&
                 (hdr_get_epoch(j->page_buf) == j->epoch)) {
-            j->root = p - 1;
-            return 0;
+            const dhara_page_t tail = hdr_get_tail(j->page_buf);
+            const dhara_block_t bb_cur = hdr_get_bb_current(j->page_buf);
+            const dhara_block_t bb_last = hdr_get_bb_last(j->page_buf);
+
+            if (dhara_journal_is_user_page(j, tail) &&
+                    (bb_cur <= j->nand->num_blocks) &&
+                    (bb_last <= j->nand->num_blocks)) {
+                j->root = p - 1;
+                return 0;
+            }
         }
 
         i--;
@@ -522,21 +532,50 @@ static int find_root(struct dhara_journal *j, dhara_page_t start,
 
 static void find_head(struct dhara_journal *j, dhara_block_t last)
 {
-    /* Never resume programming into the last open block: an early power cut
-     * during PROGRAM_EXECUTE can leave sub-threshold partial charge in a page
-     * that still reads as 0xFF/ECC_OK, causing ECC failure when reprogrammed.
-     * Advancing head to the next block forces prepare_head() to erase it fresh. */
-    j->head = next_block(j->nand, last) << j->nand->log2_ppb;
-    if (!j->head) {
-        roll_stats(j);
+    const dhara_block_t tail_blk = j->tail >> j->nand->log2_ppb;
+    const dhara_block_t first_next = next_block(j->nand, last);
+    dhara_block_t probe = first_next;
+    int has_good_blk = 0;
+    int i;
+
+    /* Verify at least one erasable block exists strictly before tail_blk
+     * before abandoning the remainder of last. */
+    for (i = 0; (i < DHARA_MAX_RETRIES) && (probe != tail_blk); i++) {
+        if (!dhara_nand_is_bad(j->nand, probe)) {
+            has_good_blk = 1;
+            break;
+        }
+        probe = next_block(j->nand, probe);
     }
 
-    /* Make sure we don't chase over the tail */
-    if (align_eq(j->head, j->tail, j->nand->log2_ppb)) {
-        j->tail = next_block(j->nand,
-                             j->tail >> j->nand->log2_ppb) <<
-                  j->nand->log2_ppb;
+    if (has_good_blk) {
+        /* Never resume programming into the last open block when a free
+         * erase block is available: an early power cut during PROGRAM_EXECUTE
+         * can leave sub-threshold partial charge in a page that still reads
+         * as 0xFF/ECC_OK. prepare_head() erases the target block fresh. */
+        j->head = first_next << j->nand->log2_ppb;
+        if (!j->head) {
+            roll_stats(j);
+        }
+        return;
     }
+
+    /* No free block precedes tail_blk: stay in last at the next verified-free
+     * checkpoint group instead of advancing j->tail over live data. */
+    dhara_page_t grp = j->root + 2;
+    while (align_eq(grp, last << j->nand->log2_ppb, j->nand->log2_ppb)) {
+        if (cp_free(j, grp)) {
+            j->head = grp;
+            return;
+        }
+        grp += ((dhara_page_t)1U << j->log2_ppc);
+    }
+
+    /* No free group in last and no good block before tail_blk: park head so
+     * prepare_head() fails cleanly with JOURNAL_FULL/TOO_BAD without erasing
+     * tail_blk or reprogramming last. */
+    j->head = ((last + 1U) << j->nand->log2_ppb) - 1U;
+    j->flags |= DHARA_JOURNAL_F_HEAD_PARKED;
 }
 
 int dhara_journal_resume(struct dhara_journal *j, dhara_error_t *err)
@@ -572,9 +611,9 @@ int dhara_journal_resume(struct dhara_journal *j, dhara_error_t *err)
     hdr_clear_user(j->page_buf, j->nand->log2_page_size);
 
     /* Advance head past the last open block so torn pages are never reprogrammed */
+    j->flags = 0;
     find_head(j, last);
 
-    j->flags = 0;
     j->tail_sync = j->tail;
 
     clear_recovery(j);
@@ -590,6 +629,9 @@ dhara_page_t dhara_journal_capacity(const struct dhara_journal *j)
 {
     const dhara_block_t max_bad = j->bb_last > j->bb_current ?
                                   j->bb_last : j->bb_current;
+    if (!j->nand->num_blocks || max_bad >= j->nand->num_blocks - 1U) {
+        return 0;
+    }
     const dhara_block_t good_blocks = j->nand->num_blocks - max_bad - 1;
     const int log2_cpb = j->nand->log2_ppb - j->log2_ppc;
     const dhara_page_t good_cps = good_blocks << log2_cpb;
@@ -621,15 +663,88 @@ dhara_page_t dhara_journal_size(const struct dhara_journal *j)
     return num_pages - num_cps;
 }
 
+/* Probe strictly between start_blk and tail_blk without mutating journal state.
+ * Returns 1 if an erasable block exists, 0 if tail_blk is reached first, or -1 if
+ * DHARA_MAX_RETRIES consecutive bad blocks are encountered. */
+static int probe_erasable_before(const struct dhara_journal *j,
+                                 dhara_block_t start_blk,
+                                 dhara_block_t tail_blk,
+                                 dhara_block_t *found_blk)
+{
+    dhara_block_t probe = start_blk;
+    int i;
+
+    for (i = 0; i < DHARA_MAX_RETRIES; i++) {
+        if (probe == tail_blk) {
+            return 0;
+        }
+        if (!dhara_nand_is_bad(j->nand, probe)) {
+            if (found_blk) {
+                *found_blk = probe;
+            }
+            return 1;
+        }
+        probe = next_block(j->nand, probe);
+    }
+
+    return -1;
+}
+
+int dhara_journal_free_blocks_before_tail(const struct dhara_journal *j, int limit)
+{
+    const dhara_block_t tail_blk = j->tail_sync >> j->nand->log2_ppb;
+    dhara_block_t probe = next_block(j->nand, j->head >> j->nand->log2_ppb);
+    int good = 0;
+    int bad_run = 0;
+
+    while ((probe != tail_blk) && (good < limit) && (bad_run < DHARA_MAX_RETRIES)) {
+        if (!dhara_nand_is_bad(j->nand, probe)) {
+            good++;
+            bad_run = 0;
+        } else {
+            bad_run++;
+        }
+        probe = next_block(j->nand, probe);
+    }
+
+    return good;
+}
+
+int dhara_journal_can_unpark(const struct dhara_journal *j)
+{
+    if (!(j->flags & DHARA_JOURNAL_F_HEAD_PARKED)) {
+        return 1;
+    }
+
+    const dhara_block_t tail_blk = j->tail_sync >> j->nand->log2_ppb;
+    const dhara_block_t first_next = next_block(j->nand, j->head >> j->nand->log2_ppb);
+
+    return probe_erasable_before(j, first_next, tail_blk, NULL) > 0;
+}
+
 int dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p,
                             uint8_t *buf, dhara_error_t *err)
 {
+    if (!dhara_journal_is_user_page(j, p)) {
+        dhara_set_error(err, DHARA_E_CORRUPT_MAP);
+        return -1;
+    }
+
     /* Offset of metadata within the metadata page */
     const dhara_page_t ppc_mask = (1 << j->log2_ppc) - 1;
     const size_t offset = hdr_user_offset(p & ppc_mask);
 
-    /* Special case: buffered metadata */
-    if (align_eq(p, j->head, j->log2_ppc)) {
+    /* Buffered metadata retained while dump_meta() is pending during paused recovery. */
+    if ((j->flags & DHARA_JOURNAL_F_NEED_DUMP_META) &&
+            (j->recover_root != DHARA_PAGE_NONE) &&
+            align_eq(p, j->recover_root, j->log2_ppc)) {
+        memcpy(buf, j->page_buf + offset, DHARA_META_SIZE);
+        return 0;
+    }
+
+    /* Special case: buffered metadata (never valid while head is parked) */
+    if (!(j->flags & DHARA_JOURNAL_F_HEAD_PARKED) &&
+            align_eq(p, j->head, j->log2_ppc)) {
         memcpy(buf, j->page_buf + offset, DHARA_META_SIZE);
         return 0;
     }
@@ -680,12 +795,25 @@ int dhara_journal_read_meta(struct dhara_journal *j, dhara_page_t p,
         if (dhara_nand_read(j->nand, cp, 0, page_bytes, dst_page, err) < 0) {
             return -1;
         }
+        if (!hdr_has_magic(dst_page)) {
+            dhara_set_error(err, DHARA_E_CORRUPT_MAP);
+            return -1;
+        }
         j->meta_cache_tags[victim] = cp;
         meta_cache_plru_touch(j, set, way);
         memcpy(buf, dst_page + offset, DHARA_META_SIZE);
         return 0;
     }
 
+    uint8_t hdr[4];
+
+    if (dhara_nand_read(j->nand, cp, 0, sizeof(hdr), hdr, err) < 0) {
+        return -1;
+    }
+    if (!hdr_has_magic(hdr)) {
+        dhara_set_error(err, DHARA_E_CORRUPT_MAP);
+        return -1;
+    }
     return dhara_nand_read(j->nand, cp,
                            offset, DHARA_META_SIZE,
                            buf, err);
@@ -731,7 +859,13 @@ void dhara_journal_dequeue(struct dhara_journal *j)
         return;
     }
 
-    j->tail = next_upage(j, j->tail);
+    /* When head is parked at the last checkpoint slot of a block, draining the
+     * preceding user page must land on head rather than wrapping past it. */
+    if ((j->flags & DHARA_JOURNAL_F_HEAD_PARKED) && (j->tail + 1U == j->head)) {
+        j->tail = j->head;
+    } else {
+        j->tail = next_upage(j, j->tail);
+    }
 
     /* If the journal is clean at the time of dequeue, then this
      * data was always obsolete, and can be reused immediately.
@@ -760,6 +894,23 @@ void dhara_journal_clear(struct dhara_journal *j)
      */
     if (dhara_journal_in_recovery(j)) {
         finish_recovery(j);
+    }
+
+    if (j->flags & DHARA_JOURNAL_F_HEAD_PARKED) {
+        j->flags &= (uint8_t)~DHARA_JOURNAL_F_HEAD_PARKED;
+        j->head = next_block(j->nand, j->head >> j->nand->log2_ppb) << j->nand->log2_ppb;
+        if (!j->head) {
+            roll_stats(j);
+        }
+        j->tail_sync = j->head;
+    } else {
+        const dhara_page_t next = next_upage(j, j->head);
+
+        if (is_aligned(j->head, j->nand->log2_ppb) ||
+                (align_eq(next, j->tail_sync, j->nand->log2_ppb) &&
+                 !align_eq(next, j->head, j->nand->log2_ppb))) {
+            j->tail_sync = j->head;
+        }
     }
 
     j->tail = j->head;
@@ -792,21 +943,85 @@ static int skip_block(struct dhara_journal *j, dhara_error_t *err)
 /* Make sure the head pointer is on a ready-to-program page. */
 static int prepare_head(struct dhara_journal *j, dhara_error_t *err)
 {
+    if (j->flags & DHARA_JOURNAL_F_HEAD_PARKED) {
+        const dhara_block_t tail_blk = j->tail_sync >> j->nand->log2_ppb;
+        const dhara_block_t first_next = next_block(j->nand, j->head >> j->nand->log2_ppb);
+        dhara_block_t probe = first_next;
+        const int probe_res = probe_erasable_before(j, first_next, tail_blk, &probe);
+
+        if (probe_res == 0) {
+            dhara_set_error(err, DHARA_E_JOURNAL_FULL);
+            return -1;
+        }
+        if (probe_res < 0) {
+            dhara_set_error(err, DHARA_E_TOO_BAD);
+            return -1;
+        }
+
+        dhara_block_t walk = first_next;
+        while (walk != probe) {
+            if (walk == 0) {
+                roll_stats(j);
+            }
+            j->bb_current++;
+            walk = next_block(j->nand, walk);
+        }
+        if (probe == 0) {
+            roll_stats(j);
+        }
+        j->flags &= (uint8_t)~DHARA_JOURNAL_F_HEAD_PARKED;
+        j->head = probe << j->nand->log2_ppb;
+    }
+
     const dhara_page_t next = next_upage(j, j->head);
     int i;
 
-    /* We can't write if doing so would cause the head pointer to
-     * roll onto the same block as the last-synced tail.
-     */
-    if (align_eq(next, j->tail_sync, j->nand->log2_ppb) &&
-            !align_eq(next, j->head, j->nand->log2_ppb)) {
+    /* A final user page outside recovery commits the checkpoint and updates tail_sync. */
+    const int commits_cp = is_aligned(j->head + 2U, j->log2_ppc) &&
+                           !(j->flags & DHARA_JOURNAL_F_RECOVERY);
+    const dhara_page_t effective_tail = commits_cp ? j->tail : j->tail_sync;
+
+    /* Before consuming the last user page of a block, verify at least one good
+     * block exists strictly before effective_tail so bad-block runs cannot wedge GC. */
+    if (!align_eq(next, j->head, j->nand->log2_ppb)) {
+        const int probe_res = probe_erasable_before(
+            j, next >> j->nand->log2_ppb, effective_tail >> j->nand->log2_ppb, NULL);
+
+        if (probe_res == 0) {
+            dhara_set_error(err, DHARA_E_JOURNAL_FULL);
+            return -1;
+        }
+        if (probe_res < 0) {
+            dhara_set_error(err, DHARA_E_TOO_BAD);
+            return -1;
+        }
+    }
+
+    if (!is_aligned(j->head, j->nand->log2_ppb)) {
+        j->flags |= DHARA_JOURNAL_F_DIRTY;
+        return 0;
+    }
+
+    if (align_eq(j->head, j->tail_sync, j->nand->log2_ppb) &&
+            (j->head != j->tail_sync || j->root != DHARA_PAGE_NONE)) {
         dhara_set_error(err, DHARA_E_JOURNAL_FULL);
         return -1;
     }
 
-    j->flags |= DHARA_JOURNAL_F_DIRTY;
-    if (!is_aligned(j->head, j->nand->log2_ppb)) {
-        return 0;
+    /* Probe read-only before mutating bb_current or F_DIRTY.
+     * Skip when head and tail_sync share the empty initial block. */
+    if (!align_eq(j->head, j->tail_sync, j->nand->log2_ppb)) {
+        const int probe_res = probe_erasable_before(
+            j, j->head >> j->nand->log2_ppb, j->tail_sync >> j->nand->log2_ppb, NULL);
+
+        if (probe_res == 0) {
+            dhara_set_error(err, DHARA_E_JOURNAL_FULL);
+            return -1;
+        }
+        if (probe_res < 0) {
+            dhara_set_error(err, DHARA_E_TOO_BAD);
+            return -1;
+        }
     }
 
     for (i = 0; i < DHARA_MAX_RETRIES; i++) {
@@ -814,7 +1029,11 @@ static int prepare_head(struct dhara_journal *j, dhara_error_t *err)
 
         if (!dhara_nand_is_bad(j->nand, blk)) {
             meta_cache_invalidate_block(j, blk);
-            return dhara_nand_erase(j->nand, blk, err);
+            if (dhara_nand_erase(j->nand, blk, err) < 0) {
+                return -1;
+            }
+            j->flags |= DHARA_JOURNAL_F_DIRTY;
+            return 0;
         }
 
         j->bb_current++;
@@ -867,6 +1086,7 @@ static int dump_meta(struct dhara_journal *j, dhara_error_t *err)
                 dhara_nand_prog(j->nand, j->head,
                                 j->page_buf, &my_err))) {
             j->recover_meta = j->head;
+            j->flags &= (uint8_t)~DHARA_JOURNAL_F_NEED_DUMP_META;
             j->head = next_upage(j, j->head);
             if (!j->head) {
                 roll_stats(j);
@@ -888,16 +1108,36 @@ static int dump_meta(struct dhara_journal *j, dhara_error_t *err)
             return -1;
         }
 
-        j->bb_current++;
         dhara_nand_mark_bad(j->nand, j->head >> j->nand->log2_ppb);
 
         if (skip_block(j, err) < 0) {
             return -1;
         }
+        j->bb_current++;
     }
 
     dhara_set_error(err, DHARA_E_TOO_BAD);
     return -1;
+}
+
+int dhara_journal_ensure_meta_dumped(struct dhara_journal *j, dhara_error_t *err)
+{
+    if (!(j->flags & DHARA_JOURNAL_F_NEED_DUMP_META)) {
+        return 0;
+    }
+    return dump_meta(j, err);
+}
+
+int dhara_journal_advance_block(struct dhara_journal *j, dhara_error_t *err)
+{
+    if (!dhara_journal_is_clean(j) || (j->flags & DHARA_JOURNAL_F_HEAD_PARKED)) {
+        dhara_set_error(err, DHARA_E_JOURNAL_FULL);
+        return -1;
+    }
+    if (is_aligned(j->head, j->nand->log2_ppb)) {
+        return 0;
+    }
+    return skip_block(j, err);
 }
 
 static int recover_from(struct dhara_journal *j,
@@ -912,10 +1152,26 @@ static int recover_from(struct dhara_journal *j,
     }
 
     /* Advance to the next free page */
-    j->bb_current++;
     if (skip_block(j, err) < 0) {
+        if (dhara_journal_in_recovery(j)) {
+            restart_recovery(j, old_head);
+        } else if (is_aligned(old_head, j->nand->log2_ppb)) {
+            dhara_nand_mark_bad(j->nand, old_head >> j->nand->log2_ppb);
+        } else {
+            /* Park past the failed page so retries never double-program it or drop buffered meta. */
+            j->recover_root = j->root;
+            j->recover_next = j->recover_root & ~((1U << j->nand->log2_ppb) - 1U);
+            j->flags |= DHARA_JOURNAL_F_RECOVERY;
+            if (!is_aligned(old_head, j->log2_ppc)) {
+                j->flags |= DHARA_JOURNAL_F_NEED_DUMP_META;
+            }
+        }
+        j->flags |= DHARA_JOURNAL_F_HEAD_PARKED;
+        j->head = (((old_head >> j->nand->log2_ppb) + 1U) << j->nand->log2_ppb) - 1U;
+        j->bb_current++;
         return -1;
     }
+    j->bb_current++;
 
     /* Are we already in the middle of a recovery? */
     if (dhara_journal_in_recovery(j)) {
@@ -933,14 +1189,16 @@ static int recover_from(struct dhara_journal *j,
     j->recover_root = j->root;
     j->recover_next =
         j->recover_root & ~((1 << j->nand->log2_ppb) - 1);
+    j->flags |= DHARA_JOURNAL_F_RECOVERY;
 
-    /* Are we holding buffered metadata? Dump it first. */
-    if (!is_aligned(old_head, j->log2_ppc) &&
-            dump_meta(j, err) < 0) {
-        return -1;
+    /* Are we holding buffered metadata? Dump it first; retain NEED_DUMP_META on failure. */
+    if (!is_aligned(old_head, j->log2_ppc)) {
+        j->flags |= DHARA_JOURNAL_F_NEED_DUMP_META;
+        if (dump_meta(j, err) < 0) {
+            return -1;
+        }
     }
 
-    j->flags |= DHARA_JOURNAL_F_RECOVERY;
     dhara_set_error(err, DHARA_E_RECOVER);
     return -1;
 }

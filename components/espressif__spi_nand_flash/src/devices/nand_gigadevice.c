@@ -110,17 +110,17 @@ esp_err_t spi_nand_gigadevice_init(spi_nand_flash_device_t *dev)
         break;
     case GIGADEVICE_DI_55: // GD5F4GQ6UExxG - 4 bits/528B ECC strength
     case GIGADEVICE_DI_45: // GD5F4GQ6RExxG - 4 bits/528B
-        // single-plane; IDM requires same odd/even block parity
-        // (2Gb partition limit for IDM is deferred)
+        // two 2Gb partitions with independent caches; IDM requires same parity within one partition
         dev->chip.num_blocks = 4096;
+        dev->chip.num_luns_per_target = 2;
         dev->chip.flags = NAND_FLAG_IDM_SAME_PARITY_REQUIRED;
         dev->ecc_decoder = &s_gd_ecc_decoder_max4;
         break;
     case GIGADEVICE_DI_95: // GD5F4GM8UExxG - 8 bits/528B ECC strength
     case GIGADEVICE_DI_85: // GD5F4GM8RExxG - 8 bits/528B
-        // single-plane; IDM requires same odd/even block parity
-        // (2Gb partition limit for IDM is deferred)
+        // two 2Gb partitions with independent caches; IDM requires same parity within one partition
         dev->chip.num_blocks = 4096;
+        dev->chip.num_luns_per_target = 2;
         dev->chip.flags = NAND_FLAG_IDM_SAME_PARITY_REQUIRED;
         dev->ecc_decoder = &s_gd_ecc_decoder_max8;
         break;

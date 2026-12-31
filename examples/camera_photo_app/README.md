@@ -194,8 +194,8 @@ Changing the NAND start page **overwrites** the photo storage area at that page 
 
 ## Storage details (SPI NAND)
 
-- Page `CONFIG_CAMERA_PHOTO_NAND_START_PAGE`: catalog containing magic `PHOT`, filenames, sizes, and page numbers.
-- Subsequent pages: JPEG files appended sequentially. Deletion updates only the catalog and does not reclaim written pages.
+- Starting at page `CONFIG_CAMERA_PHOTO_NAND_START_PAGE`: multi-page catalog sized to hold `CONFIG_CAMERA_PHOTO_MAX_COUNT` entries (`PHOT` magic, CRC32, filenames, sizes, and page ranges). Legacy single-page catalogs with overlapping entries are migrated forward automatically on mount.
+- Subsequent pages: JPEG files allocated at the append cursor, falling back to first-fit reuse of gaps left by deleted photos. Deletion trims the freed logical pages and rolls back in-RAM state on catalog write failure.
 - Filenames: incrementing `%04u.jpg`, matching the USB drive's `DCIM` contents.
 
 ## Troubleshooting

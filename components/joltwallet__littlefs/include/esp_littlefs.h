@@ -323,6 +323,37 @@ esp_err_t esp_littlefs_blockdev_inject_lookahead(esp_blockdev_handle_t blockdev,
                                                  const uint8_t *bitmap,
                                                  size_t bitmap_bytes,
                                                  bool *injected);
+
+typedef esp_err_t (*esp_littlefs_locked_op_cb_t)(void *ctx);
+
+/**
+ * Run a maintenance callback under the volume lock if the volume is a mounted,
+ * writable logical blockdev with no pending orphan/dirty state and write_gen
+ * matches expected_write_gen. Does not increment write_gen.
+ */
+esp_err_t esp_littlefs_blockdev_run_if_unchanged(esp_blockdev_handle_t blockdev,
+                                                 uint32_t expected_write_gen,
+                                                 esp_littlefs_locked_op_cb_t cb,
+                                                 void *ctx,
+                                                 bool *ran);
+
+/**
+ * Register or clear a notification hook invoked outside the volume lock after
+ * VFS operations that release logical blocks commit (unlink, rmdir, rename,
+ * O_TRUNC overwrite close, or shrinking truncate/ftruncate close).
+ */
+esp_err_t esp_littlefs_blockdev_set_reclaim_cb(esp_blockdev_handle_t blockdev,
+                                               esp_littlefs_pre_write_cb_t cb,
+                                               void *ctx);
+
+/**
+ * Snapshot write_gen and geometry for a mounted, writable logical blockdev with
+ * no pending orphan or dirty-file state (does not require an empty lookahead).
+ */
+esp_err_t esp_littlefs_blockdev_get_reclaim_state(esp_blockdev_handle_t blockdev,
+                                                  uint32_t *write_gen,
+                                                  uint32_t *block_size,
+                                                  uint32_t *block_count);
 #endif
 
 #ifdef __cplusplus

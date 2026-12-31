@@ -37,6 +37,7 @@ At the Unity menu, enter `[auto]` to run the bounded automated suite. Tests tagg
 | NAND | OOB / spare area | P1 | Programs and reads a controlled OOB range in an expendable block |
 | Reliability | Power-loss recovery | P0 | Two-phase manual prepare/verify; physically remove power at `POWER_CUT_READY` |
 | Reliability | Automated random power-loss | P0 | `power_loss_test.py` with `[plr_init]`/`[plr_run]`/`[plr_verify]` (multi-cycle hardware power cuts via `uhubctl`) |
+| Reliability | Cross-firmware warm-reset cycling | P0 | `power_loss_test.py --reset-mode warm_rts` with `[plr_fw_run]` (cycles QIO/SIO/DOUT/QOUT, cache/polling profiles, dirty `OTP_EN`/`ECC_EN`/`QE`/`BP` + `OIP=1` handoffs, `ROGUE_RESTART`, and mid-I/O `EN` resets) |
 | Reliability | Long random read/write | P1 | 10,000 deterministic random update/readback operations |
 | Reliability | Endurance / bad-block growth | P1 | 1,000 erase/program/read cycles and before/after bad-block scans |
 | Reliability | Data retention | P1 | Two-phase manual prepare/verify around the required powered-off interval |
