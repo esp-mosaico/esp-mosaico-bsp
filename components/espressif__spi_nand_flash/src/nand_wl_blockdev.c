@@ -204,12 +204,21 @@ static esp_err_t spi_nand_flash_wl_blockdev_ioctl(esp_blockdev_handle_t handle, 
 
 static esp_err_t spi_nand_flash_wl_blockdev_release(esp_blockdev_handle_t handle)
 {
+    if (!handle || !handle->ctx) {
+        return ESP_ERR_INVALID_ARG;
+    }
     esp_blockdev_handle_t nand_handle = (esp_blockdev_handle_t)handle->ctx;
     spi_nand_flash_device_t *dev_handle = (spi_nand_flash_device_t *)nand_handle->ctx;
 
-    nand_wl_detach_ops(dev_handle);
-    esp_err_t ret = nand_handle->ops->release(nand_handle);
+    if (dev_handle && !handle->device_flags.read_only) {
+        (void)spi_nand_flash_sync(dev_handle);
+    }
+    if (dev_handle) {
+        nand_wl_detach_ops(dev_handle);
+    }
+    esp_err_t ret = (nand_handle->ops && nand_handle->ops->release) ? nand_handle->ops->release(nand_handle) : ESP_ERR_INVALID_STATE;
     free(handle);
+    handle = NULL;
 
     return ret;
 }

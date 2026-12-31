@@ -201,11 +201,17 @@ esp_err_t spi_nand_flash_gc(spi_nand_flash_device_t *handle)
 
 esp_err_t spi_nand_flash_get_page_count(spi_nand_flash_device_t *handle, uint32_t *number_of_pages)
 {
+    if (!handle || !number_of_pages) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (handle->ops->get_capacity == NULL) {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    return handle->ops->get_capacity(handle, number_of_pages);
+    xSemaphoreTakeRecursive(handle->mutex, portMAX_DELAY);
+    esp_err_t ret = handle->ops->get_capacity(handle, number_of_pages);
+    xSemaphoreGiveRecursive(handle->mutex);
+    return ret;
 }
 
 esp_err_t spi_nand_flash_get_capacity(spi_nand_flash_device_t *handle, uint32_t *number_of_sectors)
@@ -215,6 +221,9 @@ esp_err_t spi_nand_flash_get_capacity(spi_nand_flash_device_t *handle, uint32_t 
 
 esp_err_t spi_nand_flash_get_page_size(spi_nand_flash_device_t *handle, uint32_t *page_size)
 {
+    if (!handle || !page_size) {
+        return ESP_ERR_INVALID_ARG;
+    }
     *page_size = handle->chip.page_size;
     return ESP_OK;
 }

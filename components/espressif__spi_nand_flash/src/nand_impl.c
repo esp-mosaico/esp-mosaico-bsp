@@ -42,6 +42,10 @@
 /* Floor for poll spacing; each STATUS read already costs a full SPI transaction,
  * so tighter polling only adds bus traffic. */
 #define NAND_WAIT_POLL_MIN_US        5U
+/* Wait briefly after 0x13/0x10 so OIP latches before the first STATUS poll.
+ * 2 us exceeds 10x typical SPI NAND tWB (max 200 ns) and keeps early STATUS polling
+ * prompt for chips (e.g. Zbit) whose ready latency depends on an early poll. */
+#define NAND_WAIT_OIP_LATCH_US       2U
 /* Periodic blocking sleep during sustained poll_short_commands bursts so IDLE feeds TWDT
  * while overlapping with NAND array read (tRD). */
 #define NAND_POLL_YIELD_INTERVAL_US  50000LL
@@ -79,6 +83,12 @@ static inline void bbt_set(spi_nand_flash_device_t *handle, uint32_t block, uint
 
 static const char *TAG = "nand_hal";
 
+#define REG_CONFIG_ECC_EN            (1U << 4)
+#define REG_CONFIG_OTP_EN            (1U << 6)
+#define REG_PROTECT_BP_MASK          0x7EU
+#define NAND_MAX_OOB_TRANSFER_BYTES  256U
+#define NAND_IS_BAD_RETRIES          3U
+
 #if !CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION
 static esp_err_t detect_chip(spi_nand_flash_device_t *dev)
 {
@@ -112,29 +122,51 @@ static esp_err_t detect_chip(spi_nand_flash_device_t *dev)
     }
 }
 
-static esp_err_t enable_quad_io_mode(spi_nand_flash_device_t *dev)
+static esp_err_t sanitize_config_register(spi_nand_flash_device_t *dev)
 {
-    uint8_t io_config;
-    esp_err_t ret = spi_nand_read_register(dev, REG_CONFIG, &io_config);
+    uint8_t orig = 0;
+    esp_err_t ret = spi_nand_read_register(dev, REG_CONFIG, &orig);
     if (ret != ESP_OK) {
         return ret;
     }
 
-    io_config |= (1 << dev->chip.quad_enable_bit_pos);
-    ESP_LOGD(TAG, "%s: quad config register value: 0x%x", __func__, io_config);
-
-    if (io_config != 0x00) {
-        ret = spi_nand_write_register(dev, REG_CONFIG, io_config);
-        if (ret == ESP_OK) {
-            uint8_t verify = 0;
-            ret = spi_nand_read_register(dev, REG_CONFIG, &verify);
-            if (ret == ESP_OK && !(verify & (1U << dev->chip.quad_enable_bit_pos))) {
-                ret = ESP_ERR_INVALID_RESPONSE;
-            }
+    uint8_t target = (uint8_t)((orig & ~REG_CONFIG_OTP_EN) | REG_CONFIG_ECC_EN);
+    const bool want_quad = (dev->config.io_mode == SPI_NAND_IO_MODE_QOUT ||
+                            dev->config.io_mode == SPI_NAND_IO_MODE_QIO);
+    if (dev->chip.has_quad_enable_bit) {
+        const uint8_t qe_mask = (uint8_t)(1U << dev->chip.quad_enable_bit_pos);
+        if (want_quad) {
+            target |= qe_mask;
+        } else {
+            target &= (uint8_t)~qe_mask;
         }
     }
 
-    return ret;
+    ESP_LOGD(TAG, "%s: config register 0x%02x -> 0x%02x", __func__, orig, target);
+    if (target != orig) {
+        ret = spi_nand_write_register(dev, REG_CONFIG, target);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
+
+    uint8_t verify = 0;
+    ret = spi_nand_read_register(dev, REG_CONFIG, &verify);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if ((verify & REG_CONFIG_OTP_EN) != 0 || (verify & REG_CONFIG_ECC_EN) == 0) {
+        ESP_LOGE(TAG, "Config register verify failed: reg=0x%02x", verify);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (dev->chip.has_quad_enable_bit) {
+        const uint8_t qe_mask = (uint8_t)(1U << dev->chip.quad_enable_bit_pos);
+        if (((verify & qe_mask) != 0) != want_quad) {
+            ESP_LOGE(TAG, "QE bit verify failed: reg=0x%02x want_quad=%d", verify, want_quad);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    return ESP_OK;
 }
 #endif /* !CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION */
 
@@ -149,6 +181,18 @@ static esp_err_t unprotect_chip(spi_nand_flash_device_t *dev)
 
     if (status != 0x00) {
         ret = spi_nand_write_register(dev, REG_PROTECT, 0);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        uint8_t verify = 0;
+        ret = spi_nand_read_register(dev, REG_PROTECT, &verify);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        if ((verify & REG_PROTECT_BP_MASK) != 0) {
+            ESP_LOGE(TAG, "Protect register remained locked: reg=0x%02x", verify);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
     }
 
     return ret;
@@ -273,11 +317,19 @@ static esp_err_t ensure_chip_ready(spi_nand_flash_device_t *dev)
     ESP_RETURN_ON_ERROR(spi_nand_read_register(dev, REG_STATUS, &status), TAG,
                         "Failed to read initial NAND status");
     if ((status & STAT_BUSY) == 0) {
-        return ESP_OK;
+        /* Reset unconditionally on warm boot so aborted SPI/FSM state starts clean. */
+        ESP_RETURN_ON_ERROR(spi_nand_reset(dev), TAG, "Init soft reset command failed");
+        nand_sleep_us(dev, 1000U);
+        return nand_wait_for_ready(dev, NAND_INIT_READY_PACE_US, NULL);
     }
 
     ESP_LOGW(TAG, "NAND busy on init (status=0x%02x); waiting for ready", status);
     esp_err_t ret = nand_wait_for_ready(dev, NAND_INIT_READY_PACE_US, NULL);
+    if (ret == ESP_OK) {
+        ESP_RETURN_ON_ERROR(spi_nand_reset(dev), TAG, "Init soft reset command failed");
+        nand_sleep_us(dev, 1000U);
+        return nand_wait_for_ready(dev, NAND_INIT_READY_PACE_US, NULL);
+    }
     if (ret != ESP_ERR_TIMEOUT) {
         return ret;
     }
@@ -371,12 +423,8 @@ esp_err_t nand_init_device(spi_nand_flash_config_t *config, spi_nand_flash_devic
     ESP_GOTO_ON_FALSE((*handle)->chip.num_luns_per_target != 0 &&
                       (*handle)->chip.num_blocks % (*handle)->chip.num_luns_per_target == 0,
                       ESP_ERR_INVALID_STATE, fail, TAG, "num_blocks not divisible by num_luns_per_target");
+    ESP_GOTO_ON_ERROR(sanitize_config_register(*handle), fail, TAG, "Failed to sanitize config register");
     ESP_GOTO_ON_ERROR(unprotect_chip(*handle), fail, TAG, "Failed to clear protection register");
-
-    if (((*handle)->config.io_mode ==  SPI_NAND_IO_MODE_QOUT || (*handle)->config.io_mode == SPI_NAND_IO_MODE_QIO)
-            && (*handle)->chip.has_quad_enable_bit) {
-        ESP_GOTO_ON_ERROR(enable_quad_io_mode(*handle), fail, TAG, "Failed to enable quad mode");
-    }
 #endif /* CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION */
 
     (*handle)->chip.page_size = 1 << (*handle)->chip.log2_page_size;
@@ -389,7 +437,7 @@ esp_err_t nand_init_device(spi_nand_flash_config_t *config, spi_nand_flash_devic
     (*handle)->read_buffer = heap_caps_aligned_alloc(dma_alignment, (*handle)->chip.page_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
     ESP_GOTO_ON_FALSE((*handle)->read_buffer != NULL, ESP_ERR_NO_MEM, fail, TAG, "nomem");
 
-    (*handle)->temp_buffer = heap_caps_aligned_alloc(dma_alignment, (*handle)->chip.page_size + dma_alignment, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    (*handle)->temp_buffer = heap_caps_aligned_alloc(dma_alignment, (*handle)->chip.page_size + NAND_MAX_OOB_TRANSFER_BYTES + dma_alignment, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
     ESP_GOTO_ON_FALSE((*handle)->temp_buffer != NULL, ESP_ERR_NO_MEM, fail, TAG, "nomem");
 
 #if CONFIG_NAND_FLASH_GENERIC_CHIP_DETECTION
@@ -426,7 +474,8 @@ esp_err_t nand_wait_for_ready(spi_nand_flash_device_t *dev, uint32_t expected_op
         poll_delay_us = NAND_WAIT_POLL_MIN_US;
     }
     if (dev->config.poll_short_commands && expected_operation_time_us <= 1000U) {
-        initial_delay_us = 0;
+        /* Wait briefly so OIP latches before the first polled STATUS read. */
+        initial_delay_us = NAND_WAIT_OIP_LATCH_US;
         poll_delay_us = NAND_WAIT_POLL_MIN_US;
 #ifndef CONFIG_IDF_TARGET_LINUX
         const int64_t now_us = esp_timer_get_time();
@@ -484,7 +533,6 @@ esp_err_t nand_wait_for_ready(spi_nand_flash_device_t *dev, uint32_t expected_op
 static esp_err_t read_page_and_wait(spi_nand_flash_device_t *dev, uint32_t page, uint8_t *status_out)
 {
     ESP_RETURN_ON_ERROR(spi_nand_read_page(dev, page), TAG, "");
-
     return nand_wait_for_ready(dev, dev->chip.read_page_delay_us, status_out);
 }
 
@@ -494,10 +542,6 @@ static esp_err_t program_execute_and_wait(spi_nand_flash_device_t *dev, uint32_t
 {
     uint8_t status;
     ESP_RETURN_ON_FALSE(spi_nand_program_execute(dev, page) == ESP_OK, ESP_ERR_NOT_FINISHED, TAG, "");
-    if (dev->config.poll_short_commands) {
-        /* Wait briefly so OIP latches before the first immediate STATUS poll. */
-        esp_rom_delay_us(20);
-    }
     ESP_RETURN_ON_FALSE(nand_wait_for_ready(dev, dev->chip.program_page_delay_us, &status) == ESP_OK,
                         ESP_ERR_NOT_FINISHED, TAG, "");
     ESP_RETURN_ON_FALSE((status & STAT_PROGRAM_FAILED) == 0, ESP_ERR_NOT_FINISHED, TAG,
@@ -524,6 +568,9 @@ static uint16_t get_column_address(spi_nand_flash_device_t *handle, uint32_t blo
 
 esp_err_t nand_is_bad(spi_nand_flash_device_t *handle, uint32_t block, bool *is_bad_status)
 {
+    if (!handle || !is_bad_status || block >= handle->chip.num_blocks) {
+        return ESP_ERR_INVALID_ARG;
+    }
     const uint8_t cached = bbt_get(handle, block);
     if (cached != BBT_UNKNOWN) {
         *is_bad_status = (cached == BBT_BAD);
@@ -531,71 +578,98 @@ esp_err_t nand_is_bad(spi_nand_flash_device_t *handle, uint32_t block, bool *is_
     }
 
     uint32_t first_block_page = block * (1 << handle->chip.log2_ppb);
+    uint16_t column_addr = get_column_address(handle, block, handle->chip.page_size);
     // Markers layout: [bad_block_marker (bytes 0-1)][page_used_marker (bytes 2-3)]
     uint8_t markers[4];
     esp_err_t ret = ESP_OK;
 
-    ESP_GOTO_ON_ERROR(read_page_and_wait(handle, first_block_page, NULL), fail, TAG, "");
-
-    uint16_t column_addr = get_column_address(handle, block, handle->chip.page_size);
-
-    // Read 4 bytes to include both bad block marker and page status
-    ESP_GOTO_ON_ERROR(spi_nand_read(handle, (uint8_t *) handle->read_buffer, column_addr, 4),
-                      fail, TAG, "");
+    /* Retry transient SPI/READY errors so runtime GC never skips a live block. */
+    for (uint32_t attempt = 0; attempt < NAND_IS_BAD_RETRIES; ++attempt) {
+        ret = read_page_and_wait(handle, first_block_page, NULL);
+        if (ret == ESP_OK) {
+            ret = spi_nand_read(handle, (uint8_t *)handle->read_buffer, column_addr, 4);
+        }
+        if (ret == ESP_OK) {
+            break;
+        }
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Error in nand_is_bad %d", ret);
+        return ret;
+    }
 
     memcpy(&markers, handle->read_buffer, sizeof(markers));
     ESP_LOGV(TAG, "is_bad, block=%"PRIu32", page=%"PRIu32",indicator = %02x,%02x", block, first_block_page, markers[0], markers[1]);
     bool first_byte_only = handle->chip.flags & NAND_FLAG_BBM_FIRST_BYTE_ONLY;
     *is_bad_status = markers[0] != 0xFF || (!first_byte_only && markers[1] != 0xFF);
     bbt_set(handle, block, *is_bad_status ? BBT_BAD : BBT_GOOD);
-    return ret;
+    return ESP_OK;
+}
 
-fail:
-    ESP_LOGE(TAG, "Error in nand_is_bad %d", ret);
+static esp_err_t write_bad_block_marker(spi_nand_flash_device_t *handle, uint32_t block, uint32_t first_block_page)
+{
+    // Markers layout: [bad_block_marker (bytes 0-1)][page_used_marker (bytes 2-3)]
+    const uint8_t markers[4] = { 0x00, 0x00, 0xFF, 0xFF };
+    const uint16_t main_col = get_column_address(handle, block, 0);
+    const uint16_t oob_col = get_column_address(handle, block, handle->chip.page_size);
+
+    /* Use read_buffer (never work_buffer, which holds Dhara page_buf) with reset-to-0xFF main load. */
+    memset(handle->read_buffer, 0xFF, handle->chip.page_size);
+    esp_err_t ret = spi_nand_write_enable(handle);
+    if (ret == ESP_OK) {
+        ret = spi_nand_program_load(handle, handle->read_buffer, main_col, handle->chip.page_size);
+    }
+    if (ret == ESP_OK) {
+        ret = spi_nand_program_load(handle, markers, oob_col, sizeof(markers));
+    }
+    if (ret == ESP_OK) {
+        ret = program_execute_and_wait(handle, first_block_page);
+    }
     return ret;
 }
 
 esp_err_t nand_mark_bad(spi_nand_flash_device_t *handle, uint32_t block)
 {
-    esp_err_t ret = ESP_OK;
-
-    uint32_t first_block_page = block * (1 << handle->chip.log2_ppb);
-    // Markers layout: [bad_block_marker (bytes 0-1)][page_used_marker (bytes 2-3)]
-    const uint8_t markers[4] = { 0x00, 0x00, 0xFF, 0xFF }; //// 0x0000 (bad block), 0xFFFF (free)
-    uint8_t status;
-    ESP_LOGD(TAG, "mark_bad, block=%"PRIu32", page=%"PRIu32"", block, first_block_page);
-
-    ESP_GOTO_ON_ERROR(read_page_and_wait(handle, first_block_page, NULL), fail, TAG, "");
-    ESP_GOTO_ON_ERROR(spi_nand_write_enable(handle), fail, TAG, "");
-    ESP_GOTO_ON_ERROR(spi_nand_erase_block(handle, first_block_page),
-                      fail, TAG, "");
-    ESP_GOTO_ON_ERROR(nand_wait_for_ready(handle, handle->chip.erase_block_delay_us, &status),
-                      fail, TAG, "");
-    if ((status & STAT_ERASE_FAILED) != 0) {
-        ret = ESP_ERR_NOT_FINISHED;
-        goto fail;
+    if (!handle || block >= handle->chip.num_blocks) {
+        return ESP_ERR_INVALID_ARG;
     }
 
-    ESP_GOTO_ON_ERROR(spi_nand_write_enable(handle), fail, TAG, "");
+    uint32_t first_block_page = block * (1 << handle->chip.log2_ppb);
+    ESP_LOGD(TAG, "mark_bad, block=%"PRIu32", page=%"PRIu32"", block, first_block_page);
 
-    uint16_t column_addr = get_column_address(handle, block, handle->chip.page_size);
-
-    // Write 4 bytes: bad block marker (0x0000) + page used marker (0xFFFF)
-    ESP_GOTO_ON_ERROR(spi_nand_program_load(handle, (const uint8_t *) &markers,
-                                            column_addr, 4), fail, TAG, "");
-    ESP_GOTO_ON_ERROR(program_execute_and_wait(handle, first_block_page), fail, TAG, "");
+    /* Always retire the block in RAM BBT even if programming the OOB marker fails. */
     bbt_set(handle, block, BBT_BAD);
 
+    /* Program the 0x0000 marker directly without erasing first, so erase-failed blocks
+     * are still marked bad and power loss cannot wipe the fault evidence to 0xFF. */
+    esp_err_t ret = write_bad_block_marker(handle, block, first_block_page);
+    if (ret != ESP_OK) {
+        uint8_t status = 0;
+        if (spi_nand_write_enable(handle) == ESP_OK &&
+                spi_nand_erase_block(handle, first_block_page) == ESP_OK &&
+                nand_wait_for_ready(handle, handle->chip.erase_block_delay_us, &status) == ESP_OK) {
+            /* Attempt to program the marker even if erase reported STAT_ERASE_FAILED. */
+            ret = write_bad_block_marker(handle, block, first_block_page);
+        }
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Error in nand_mark_bad %d", ret);
+        return ret;
+    }
+
 #if CONFIG_NAND_FLASH_VERIFY_WRITE
-    // nand_is_bad() reloads the page and checks the bad block marker; the other bytes do not matter for a bad block
+    // Bypass RAM BBT cache so verification reads the media directly.
     bool is_bad = false;
-    ESP_GOTO_ON_ERROR(nand_is_bad(handle, block, &is_bad), fail, TAG, "");
-    ESP_GOTO_ON_FALSE(is_bad, ESP_FAIL, fail, TAG, "mark_bad verification failed, block=%"PRIu32, block);
+    bbt_set(handle, block, BBT_UNKNOWN);
+    ret = nand_is_bad(handle, block, &is_bad);
+    bbt_set(handle, block, BBT_BAD);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Error in nand_mark_bad verify %d", ret);
+        return ret;
+    }
+    ESP_RETURN_ON_FALSE(is_bad, ESP_FAIL, TAG, "mark_bad verification failed, block=%"PRIu32, block);
 #endif //CONFIG_NAND_FLASH_VERIFY_WRITE
-    return ret;
-fail:
-    ESP_LOGE(TAG, "Error in nand_mark_bad %d", ret);
-    return ret;
+    return ESP_OK;
 }
 
 esp_err_t nand_erase_block(spi_nand_flash_device_t *handle, uint32_t block)
@@ -870,11 +944,6 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
 #if CONFIG_NAND_FLASH_VERIFY_WRITE
     verify_buf = heap_caps_malloc(handle->chip.page_size, NAND_PAGE_BUF_CAPS);
     ESP_GOTO_ON_FALSE(verify_buf != NULL, ESP_ERR_NO_MEM, fail, TAG, "nomem");
-    if (!need_ram_copy) {
-        // Internal Data Move programs the markers of src
-        ESP_GOTO_ON_ERROR(spi_nand_read(handle, markers, src_column_addr + handle->chip.page_size, sizeof(markers)),
-                          fail, TAG, "");
-    }
 #endif //CONFIG_NAND_FLASH_VERIFY_WRITE
 
     ESP_GOTO_ON_ERROR(spi_nand_write_enable(handle), fail, TAG, "");
@@ -882,10 +951,11 @@ esp_err_t nand_copy(spi_nand_flash_device_t *handle, uint32_t src, uint32_t dst)
     if (need_ram_copy) {
         ESP_GOTO_ON_ERROR(spi_nand_program_load(handle, copy_buf, dst_column_addr, handle->chip.page_size),
                           fail, TAG, "");
-        ESP_GOTO_ON_ERROR(spi_nand_program_load(handle, markers,
-                                                dst_column_addr + handle->chip.page_size, sizeof(markers)),
-                          fail, TAG, "");
     }
+    /* Always rewrite clean OOB markers so an unprotected BBM bitflip on src never poisons dst block page 0. */
+    ESP_GOTO_ON_ERROR(spi_nand_program_load(handle, markers,
+                                            dst_column_addr + handle->chip.page_size, sizeof(markers)),
+                      fail, TAG, "");
 
     ESP_GOTO_ON_ERROR(program_execute_and_wait(handle, dst), fail, TAG, "");
 
