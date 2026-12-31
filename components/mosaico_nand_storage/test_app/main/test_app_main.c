@@ -21,7 +21,8 @@ void tearDown(void)
     (void)mosaico_nand_storage_unmount();
     nand_test_cleanup();
     esp_reent_cleanup();
-    unity_utils_evaluate_leaks_direct(512);
+    /* Cold-boot one-time SPI, LEDC rail ramp, and VFS singletons take ~572 B. */
+    unity_utils_evaluate_leaks_direct(768);
 }
 
 void app_main(void)

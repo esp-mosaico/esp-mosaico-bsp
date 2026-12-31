@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "dhara/error.h"
+#include "dhara/nand.h"
 #include "esp_err.h"
 #include "spi_nand_flash.h"
 
@@ -22,6 +24,8 @@ typedef struct {
 esp_err_t nand_test_raw_open(nand_test_raw_t *ctx, uint32_t clock_hz, spi_nand_flash_io_mode_t mode, bool poll_short);
 void nand_test_raw_close(nand_test_raw_t *ctx);
 void nand_test_cleanup(void);
+/* Leaves volatile config/protect bits dirty and optionally starts a page-0 read without waiting for OIP. */
+esp_err_t nand_test_pollute_registers(bool flip_qe, bool start_read_busy);
 /* Stops copy fault injection and releases its block device (test_nand_copy_faults.c). */
 void nand_copy_fault_cleanup(void);
 esp_err_t nand_test_reset(nand_test_raw_t *ctx);
@@ -58,3 +62,7 @@ typedef struct {
 void nand_perf_probe_reset(void);
 void nand_perf_probe_enable(bool enable);
 void nand_perf_probe_get(nand_perf_stats_t *out);
+
+typedef int (*nand_test_dhara_read_hook_t)(const struct dhara_nand *n, dhara_page_t p, size_t offset, size_t length,
+                                           uint8_t *data, dhara_error_t *err);
+void nand_test_set_dhara_read_hook(const struct dhara_nand *target, nand_test_dhara_read_hook_t hook);

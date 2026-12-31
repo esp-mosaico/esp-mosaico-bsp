@@ -369,10 +369,12 @@ static int64_t probe_delayed_ready(nand_test_raw_t *raw, probe_op_t op, uint32_t
         if (status & STAT_BUSY) ++busy_reads;
     } while ((status & STAT_BUSY) && esp_timer_get_time() - start < (int64_t)delay_us + 200000);
     int64_t end = esp_timer_get_time();
+    /* When the first STATUS poll already returns READY, no stale BUSY was observed. */
+    int64_t stale_us = busy_reads ? (end - polling) : 0;
     printf("delayed_ready op=%s delay_us=%" PRIu32 " early_poll=%d busy_reads=%" PRIu32 " final=0x%02x ready_us=%" PRId64 " stale_us=%" PRId64 "\n",
-           names[op], delay_us, early_poll, busy_reads, status, end - start, end - polling);
+           names[op], delay_us, early_poll, busy_reads, status, end - start, stale_us);
     TEST_ASSERT_EQUAL_HEX8(0, status & STAT_BUSY);
-    return end - polling;
+    return stale_us;
 }
 
 /* Zbit keeps reporting BUSY after a polling gap, even when the operation finished long ago:

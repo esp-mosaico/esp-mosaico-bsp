@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
 # SPDX-License-Identifier: Apache-2.0
-"""Host-driven extreme random power-loss test runner for mosaico_nand_storage using uhubctl."""
+"""Host-driven extreme random power-loss (uhubctl) and warm-reset (warm_rts) test runner for mosaico_nand_storage."""
 
 import argparse
 import csv
@@ -57,11 +57,25 @@ STRATEGIES = (
     "mid_dtree",
     "mid_churn",
     "mount_cut",
+    "rogue_restart",
 )
+FW_PROFILE_COUNT = 4
 
 
 def parse_int(val: str) -> int:
     return int(val, 0)
+
+
+UNITY_FAIL_SUMMARY_RE = re.compile(r"\b\d+\s+Tests\s+[1-9]\d*\s+Failures\b")
+
+
+def is_unity_failure_line(line: str) -> bool:
+    stripped = line.strip()
+    if stripped == "FAIL" or ":FAIL:" in stripped or stripped.endswith(":FAIL"):
+        return True
+    if "FAIL" in stripped and ("Tests" in stripped or "TEST(" in stripped):
+        return True
+    return bool(UNITY_FAIL_SUMMARY_RE.search(stripped))
 
 
 def is_allowed_dir_entry(path: str) -> bool:
@@ -120,6 +134,7 @@ class PowerLossRunner:
             "total_bg_writes": 0,
             "total_stalls": 0,
             "total_mount_cuts": 0,
+            "total_rogue_restarts": 0,
             "total_wal_rotations": 0,
             "total_wal_torn": 0,
         }
@@ -129,6 +144,7 @@ class PowerLossRunner:
 
         self.cycle_rows: List[Dict[str, Any]] = []
         self.health_rows: List[Dict[str, Any]] = []
+        self.profiles_exercised: Dict[str, int] = {}
         self.boot_download_retries = 0
         self.last_power_on_ts = 0.0
         self.in_init = False
@@ -166,8 +182,11 @@ class PowerLossRunner:
 
     def open_serial(self) -> None:
         self.close_serial()
-        # Open with default modem lines to avoid DTR/RTS auto-reset edge on CP2102N.
+        # Open with default modem lines to avoid spurious DTR/RTS edges on uhubctl cuts.
         self.ser = serial.Serial(self.args.port, self.args.baud, timeout=0.05)
+        if self.args.reset_mode == "warm_rts":
+            self.ser.dtr = False
+            self.ser.rts = False
 
     def get_usb_devnum(self) -> Optional[int]:
         devnum_path = f"/sys/bus/usb/devices/{self.args.hub}.{self.args.hub_port}/devnum"
@@ -182,7 +201,7 @@ class PowerLossRunner:
     def _consume_power_cut_line(self, line: str) -> Tuple[int, int, int, int, int, int]:
         parsed = parse_plr_line(line)
         if not parsed:
-            if "FAIL" in line and ("Tests" in line or "TEST(" in line):
+            if is_unity_failure_line(line):
                 raise RuntimeError(f"Runtime failure during power-off window: {line}")
             return 0, 0, 0, 0, 0, 0
         tag, kv = parsed
@@ -350,6 +369,44 @@ class PowerLossRunner:
                 return
         raise TimeoutError("Timed out waiting for Unity menu")
 
+    def warm_reset_rts(self) -> Tuple[float, int, int, int, int, int, int]:
+        if self.ser is None:
+            self.open_serial()
+        extra_begins = 0
+        extra_commits = 0
+        last_reads = 0
+        last_meta = 0
+        last_bgw = 0
+        last_stalls = 0
+        drain_end = time.monotonic() + 0.03
+        while time.monotonic() < drain_end:
+            line = self.read_line(0.005)
+            if line is None:
+                break
+            b, c, r, m, w, s = self._consume_power_cut_line(line)
+            extra_begins += b
+            extra_commits += c
+            last_reads = max(last_reads, r)
+            last_meta = max(last_meta, m)
+            last_bgw = max(last_bgw, w)
+            last_stalls = max(last_stalls, s)
+
+        hold_s = self.rng.uniform(0.08, 0.15)
+        self.log_host(f"Pulsing EN via RTS ({hold_s * 1000:.0f}ms, NAND stays powered)")
+        self.ser.dtr = False
+        self.ser.rts = True
+        time.sleep(hold_s)
+        self.last_power_on_ts = time.monotonic()
+        self.ser.dtr = False
+        self.ser.rts = False
+        self.rx_buf.clear()
+        return hold_s, extra_begins, extra_commits, last_reads, last_meta, last_bgw, last_stalls
+
+    def trigger_reset(self) -> Tuple[float, int, int, int, int, int, int]:
+        if self.args.reset_mode == "warm_rts":
+            return self.warm_reset_rts()
+        return self.power_off_and_on()
+
     def ensure_unity_menu(self, max_retries: int = 3) -> None:
         for attempt in range(max_retries + 1):
             try:
@@ -360,10 +417,13 @@ class PowerLossRunner:
                     raise RuntimeError(f"Entered ROM download mode {max_retries + 1} times consecutively: {exc}") from exc
                 self.boot_download_retries += 1
                 self.log_host(
-                    f"ROM download mode glitch detected ({exc}); power-cycling to retry ({attempt + 1}/{max_retries})"
+                    f"ROM download mode glitch detected ({exc}); resetting to retry ({attempt + 1}/{max_retries})"
                 )
-                self.close_serial()
-                _ = self.power_off_and_on()
+                if self.args.reset_mode == "warm_rts":
+                    _ = self.warm_reset_rts()
+                else:
+                    self.close_serial()
+                    _ = self.power_off_and_on()
 
     def apply_event(self, tag: str, kv: Dict[str, str]) -> None:
         if tag == "PLR_CANARY_INIT":
@@ -478,7 +538,7 @@ class PowerLossRunner:
                         raise RuntimeError("Unity finished [plr_init] without PLR_INIT_OK")
                     self.log_host(f"Init complete: baseline_total={self.oracle['baseline_total']}")
                     return
-                if "FAIL" in line and ("Tests" in line or "TEST(" in line):
+                if is_unity_failure_line(line):
                     raise RuntimeError(f"Init test failed: {line}")
             raise TimeoutError("Timed out waiting for [plr_init]")
         finally:
@@ -504,7 +564,7 @@ class PowerLossRunner:
                 continue
             parsed = parse_plr_line(line)
             if not parsed:
-                if "FAIL" in line and ("Tests" in line or "TEST(" in line):
+                if is_unity_failure_line(line):
                     raise RuntimeError(f"Device reported test failure during verify: {line}")
                 continue
             tag, kv = parsed
@@ -532,6 +592,7 @@ class PowerLossRunner:
                     "size": parse_int(kv["size"]),
                     "crc": parse_int(kv["crc"]),
                     "err": parse_int(kv["err"]),
+                    "checked": parse_int(kv["checked"]) if "checked" in kv else (0 if op == "BALLAST" else 1),
                 }
                 if op == "ATOM":
                     snap["atom"][slot] = st
@@ -549,10 +610,17 @@ class PowerLossRunner:
         raise TimeoutError("Timed out waiting for PLR_VERIFY_DONE")
 
     def _validate_atomic_slots(
-        self, label: str, count: int, snap_map: Dict[str, Any], oracle_map: Dict[str, Any], update_oracle: bool
-    ) -> Tuple[int, int]:
+        self,
+        label: str,
+        count: int,
+        snap_map: Dict[str, Any],
+        oracle_map: Dict[str, Any],
+        update_oracle: bool,
+        defer_unchecked_ballast: bool = False,
+    ) -> Tuple[int, int, bool]:
         kept_old = 0
         committed_new = 0
+        need_full_ballast = False
         for i in range(count):
             slot = str(i)
             obs = snap_map.get(slot)
@@ -575,6 +643,13 @@ class PowerLossRunner:
                         f"{label} slot {slot} unexpected change without inflight: obs={obs_tuple} exp={comm_tuple}"
                     )
             else:
+                if label == "BALLAST" and obs.get("checked", 1) != 1:
+                    if defer_unchecked_ballast:
+                        need_full_ballast = True
+                        continue
+                    raise AssertionError(
+                        f"BALLAST slot {slot} inflight outcome accepted without full payload verification: obs={obs}"
+                    )
                 inf_tuple = (inf["gen"], inf["size"], inf["crc"])
                 if obs_tuple == inf_tuple:
                     committed_new += 1
@@ -588,7 +663,7 @@ class PowerLossRunner:
                     )
                 if update_oracle:
                     oentry["inflight"] = None
-        return kept_old, committed_new
+        return kept_old, committed_new, need_full_ballast
 
     def _validate_wal(self, snap: Dict[str, Any], update_oracle: bool) -> Tuple[int, int, int]:
         wal_obs = snap["wal"]
@@ -651,12 +726,21 @@ class PowerLossRunner:
 
         return kept_old, committed_new, wal_torn
 
-    def validate_snapshot(self, snap: Dict[str, Any], update_oracle: bool = True, expect_cold_boot: bool = False) -> Dict[str, Any]:
+    def validate_snapshot(
+        self,
+        snap: Dict[str, Any],
+        update_oracle: bool = True,
+        expect_cold_boot: bool = False,
+        allowed_reset_reasons: Tuple[int, ...] = (1,),
+        defer_unchecked_ballast: bool = False,
+    ) -> Dict[str, Any]:
         boot = snap["boot"]
         if expect_cold_boot:
             max_uptime_ms = int((time.monotonic() - self.last_power_on_ts) * 1000) + 5000 if self.last_power_on_ts > 0 else 20000
-            if not boot or boot["reset_reason"] != 1 or boot["uptime_ms"] > max_uptime_ms:
-                raise AssertionError(f"Expected cold power-on boot (max_uptime={max_uptime_ms}ms), got: {boot}")
+            if not boot or boot["reset_reason"] not in allowed_reset_reasons or boot["uptime_ms"] > max_uptime_ms:
+                raise AssertionError(
+                    f"Expected reset in {allowed_reset_reasons} (max_uptime={max_uptime_ms}ms), got: {boot}"
+                )
 
         mnt = snap["mount"]
         if not mnt or mnt["err"] != 0 or mnt["storage_err"] != 0 or mnt["recov"] != 0:
@@ -688,11 +772,13 @@ class PowerLossRunner:
         committed_new = 0
         mut_corrupt = 0
 
-        a_old, a_new = self._validate_atomic_slots("ATOM", 8, snap["atom"], self.oracle["atom"], update_oracle)
+        a_old, a_new, _ = self._validate_atomic_slots("ATOM", 8, snap["atom"], self.oracle["atom"], update_oracle)
         kept_old += a_old
         committed_new += a_new
 
-        b_old, b_new = self._validate_atomic_slots("BALLAST", BALLAST_SLOTS, snap["ballast"], self.oracle["ballast"], update_oracle)
+        b_old, b_new, need_full_ballast = self._validate_atomic_slots(
+            "BALLAST", BALLAST_SLOTS, snap["ballast"], self.oracle["ballast"], update_oracle, defer_unchecked_ballast
+        )
         kept_old += b_old
         committed_new += b_new
 
@@ -770,14 +856,15 @@ class PowerLossRunner:
             "churn_orphans": len(churn_orphans),
             "dtree_orphans": len(dtree_orphans),
             "bgw_orphans": len(bgw_orphans),
+            "need_full_ballast": need_full_ballast,
         }
 
-    def run_verify_health(self, label: str) -> Dict[str, Any]:
+    def run_verify_health(self, label: str, update_oracle: bool = False) -> Dict[str, Any]:
         self.log_host(f"Running [plr_verify] full 16 MiB health check ({label})")
         self.ensure_unity_menu()
         self.send_cmd("[plr_verify]")
         snap = self.collect_verify_snapshot(timeout_s=150.0)
-        res = self.validate_snapshot(snap, update_oracle=False)
+        res = self.validate_snapshot(snap, update_oracle=update_oracle, defer_unchecked_ballast=False)
 
         storage_info = None
         health_info = None
@@ -799,6 +886,19 @@ class PowerLossRunner:
                 if self.oracle["baseline_bad_blocks"] is None:
                     self.oracle["baseline_bad_blocks"] = health_info["bad_blocks"]
                     self.save_oracle()
+                if health_info["bad_blocks"] > self.oracle["baseline_bad_blocks"]:
+                    raise AssertionError(
+                        f"New bad blocks detected ({label}): {health_info['bad_blocks']} > baseline {self.oracle['baseline_bad_blocks']}"
+                    )
+                if self.oracle.get("baseline_uncorrectable_pages") is None:
+                    self.oracle["baseline_uncorrectable_pages"] = health_info["uncorrectable_pages"]
+                    self.save_oracle()
+                elif (self.args.reset_mode == "warm_rts" and
+                      health_info["uncorrectable_pages"] > self.oracle["baseline_uncorrectable_pages"]):
+                    raise AssertionError(
+                        f"New uncorrectable pages in warm_rts ({label}): "
+                        f"{health_info['uncorrectable_pages']} > baseline {self.oracle['baseline_uncorrectable_pages']}"
+                    )
                 row = {
                     "label": label,
                     "bad_blocks": health_info["bad_blocks"],
@@ -815,7 +915,7 @@ class PowerLossRunner:
                     f"used={row['used']}/{row['total']}"
                 )
                 return row
-            if "FAIL" in line and ("Tests" in line or "TEST(" in line):
+            if is_unity_failure_line(line):
                 raise RuntimeError(f"Health verify failed: {line}")
         raise TimeoutError("Timed out waiting for [plr_verify]")
 
@@ -835,7 +935,7 @@ class PowerLossRunner:
                     if res["err"] != 0 or res["total"] != self.oracle["baseline_total"] or res["used"] > res["total"]:
                         raise AssertionError(f"Post-verify GO info mismatch: {res}")
                     return res
-            if "FAIL" in line and ("Tests" in line or "TEST(" in line):
+            if is_unity_failure_line(line):
                 raise RuntimeError(f"Device failed after GO: {line}")
         raise TimeoutError("Timed out waiting for PLR_GO_OK")
 
@@ -857,13 +957,64 @@ class PowerLossRunner:
                 if not saw_ok:
                     raise RuntimeError("Unity finished RECOVER without PLR_RECOVER_OK")
                 return
-            if "FAIL" in line and ("Tests" in line or "TEST(" in line):
+            if is_unity_failure_line(line):
                 raise RuntimeError(f"Device failed after RECOVER: {line}")
         raise TimeoutError("Timed out waiting for PLR_RECOVER_OK")
 
-    def inject_mount_cut(self) -> None:
+    def enter_plr_run(self, profile_id: Optional[int] = None, pollute: int = 0) -> Optional[Dict[str, Any]]:
         self.ensure_unity_menu()
-        self.send_cmd("[plr_run]")
+        if self.args.reset_mode != "warm_rts":
+            self.send_cmd("[plr_run]")
+            return None
+        pid = 0 if profile_id is None else profile_id
+        self.send_cmd("[plr_fw_run]")
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            line = self.read_line(0.5)
+            if line is None:
+                continue
+            parsed = parse_plr_line(line)
+            if parsed and parsed[0] == "PLR_FW_PROMPT":
+                break
+            if is_unity_failure_line(line):
+                raise RuntimeError(f"Failed entering [plr_fw_run]: {line}")
+        else:
+            raise TimeoutError("Timed out waiting for PLR_FW_PROMPT")
+
+        self.send_cmd(f"PROFILE {pid} {1 if pollute else 0}")
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            line = self.read_line(0.5)
+            if line is None:
+                continue
+            parsed = parse_plr_line(line)
+            if parsed and parsed[0] == "PLR_PROFILE":
+                info = parsed[1]
+                pname = info.get("name", f"profile_{pid}")
+                self.profiles_exercised[pname] = self.profiles_exercised.get(pname, 0) + 1
+                return info
+            if is_unity_failure_line(line):
+                raise RuntimeError(f"Failed selecting profile {pid}: {line}")
+        raise TimeoutError("Timed out waiting for PLR_PROFILE")
+
+    def wait_rogue_restart(self, timeout_s: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            line = self.read_line(0.5)
+            if line is None:
+                continue
+            parsed = parse_plr_line(line)
+            if parsed and parsed[0] == "PLR_ROGUE_RESTART":
+                self.last_power_on_ts = time.monotonic()
+                self.oracle["total_rogue_restarts"] += 1
+                self.save_oracle()
+                return
+            if is_unity_failure_line(line):
+                raise RuntimeError(f"Device failed before ROGUE_RESTART: {line}")
+        raise TimeoutError("Timed out waiting for PLR_ROGUE_RESTART")
+
+    def inject_mount_cut(self, profile_id: Optional[int] = None, pollute: int = 0) -> None:
+        _ = self.enter_plr_run(profile_id, pollute)
         cut_delay = self.rng.uniform(0.06, 0.45)
         end_ts = time.monotonic() + cut_delay
         while time.monotonic() < end_ts:
@@ -872,12 +1023,18 @@ class PowerLossRunner:
             if line is None:
                 continue
             parsed = parse_plr_line(line)
-            if parsed and parsed[0] == "PLR_VERIFY_FAIL":
-                raise RuntimeError(f"Verify failure before mount double power-cut: {line}")
-            if "FAIL" in line and ("Tests" in line or "TEST(" in line):
-                raise RuntimeError(f"Device failure before mount double power-cut: {line}")
-        self.log_host(f"Injecting mount/recovery double power-cut after {cut_delay:.3f}s")
-        _ = self.power_off_and_on()
+            if parsed and parsed[0] in ("PLR_VERIFY_FAIL", "PLR_CANARY", "PLR_STATE"):
+                if parsed[0] == "PLR_VERIFY_FAIL":
+                    raise RuntimeError(f"Verify failure before mount double cut: {line}")
+                if parsed[0] == "PLR_CANARY" and parse_int(parsed[1].get("ok", "0")) != 1:
+                    raise RuntimeError(f"Canary corrupt before mount double cut: {line}")
+                if parsed[0] == "PLR_STATE" and parsed[1].get("op") in ("ATOM", "BALLAST"):
+                    if parse_int(parsed[1].get("corrupt", "0")) != 0 or parse_int(parsed[1].get("present", "0")) != 1:
+                        raise RuntimeError(f"Atomic file corrupt/missing before mount double cut: {line}")
+            if is_unity_failure_line(line):
+                raise RuntimeError(f"Device failure before mount double cut: {line}")
+        self.log_host(f"Injecting mount/recovery double reset after {cut_delay:.3f}s")
+        _ = self.trigger_reset()
         self.oracle["total_mount_cuts"] += 1
         self.save_oracle()
 
@@ -894,6 +1051,8 @@ class PowerLossRunner:
                 break
             if parsed and parsed[0] == "PLR_WORKLOAD_ERROR":
                 raise RuntimeError(f"Workload error before start: {line}")
+            if is_unity_failure_line(line):
+                raise RuntimeError(f"Unity failure waiting for PLR_WORKLOAD_START: {line}")
         if not started:
             raise TimeoutError("Timed out waiting for PLR_WORKLOAD_START")
 
@@ -936,7 +1095,7 @@ class PowerLossRunner:
                 continue
             parsed = parse_plr_line(line)
             if not parsed:
-                if "FAIL" in line and ("Tests" in line or "TEST(" in line):
+                if is_unity_failure_line(line):
                     raise RuntimeError(f"Runtime failure during workload: {line}")
                 continue
             tag, kv = parsed
@@ -981,7 +1140,7 @@ class PowerLossRunner:
                     cut_deadline = time.monotonic() + self.rng.uniform(0.005, 0.200)
 
         run_ms = (time.monotonic() - start_ts) * 1000.0
-        off_duration, extra_begins, extra_commits, extra_reads, extra_meta, extra_bgw, extra_stalls = self.power_off_and_on()
+        off_duration, extra_begins, extra_commits, extra_reads, extra_meta, extra_bgw, extra_stalls = self.trigger_reset()
         final_reads = max(cycle_reads, extra_reads)
         final_meta = max(cycle_meta, extra_meta)
         final_bgw = max(cycle_bgw, extra_bgw)
@@ -1005,17 +1164,45 @@ class PowerLossRunner:
             "stalls": final_stalls,
         }
 
+    def build_profile_schedule(self, cycles: int) -> List[int]:
+        if self.args.reset_mode != "warm_rts":
+            return [0] * cycles
+        sched: List[int] = []
+        prev = -1
+        for i in range(cycles):
+            if i < FW_PROFILE_COUNT:
+                cand = i
+            else:
+                choices = [p for p in range(FW_PROFILE_COUNT) if p != prev]
+                cand = self.rng.choice(choices)
+            sched.append(cand)
+            prev = cand
+        return sched
+
     def build_strategy_schedule(self, cycles: int) -> List[str]:
-        weights = [
-            ("short", 0.06),
-            ("medium", 0.10),
-            ("mid_atom", 0.14),
-            ("mid_ballast", 0.14),
-            ("mid_wal", 0.14),
-            ("mid_dtree", 0.18),
-            ("mid_churn", 0.14),
-            ("mount_cut", 0.10),
-        ]
+        if self.args.reset_mode == "warm_rts":
+            weights = [
+                ("short", 0.06),
+                ("medium", 0.08),
+                ("mid_atom", 0.12),
+                ("mid_ballast", 0.12),
+                ("mid_wal", 0.12),
+                ("mid_dtree", 0.14),
+                ("mid_churn", 0.10),
+                ("mount_cut", 0.10),
+                ("rogue_restart", 0.16),
+            ]
+        else:
+            weights = [
+                ("short", 0.06),
+                ("medium", 0.10),
+                ("mid_atom", 0.14),
+                ("mid_ballast", 0.14),
+                ("mid_wal", 0.14),
+                ("mid_dtree", 0.18),
+                ("mid_churn", 0.14),
+                ("mount_cut", 0.10),
+            ]
         sched: List[str] = []
         for name, frac in weights:
             sched.extend([name] * int(round(cycles * frac)))
@@ -1023,9 +1210,9 @@ class PowerLossRunner:
             sched.append("medium")
         sched = sched[:cycles]
         self.rng.shuffle(sched)
-        if sched and sched[0] == "mount_cut":
+        if sched and sched[0] in ("mount_cut", "rogue_restart"):
             for i in range(1, len(sched)):
-                if sched[i] != "mount_cut":
+                if sched[i] not in ("mount_cut", "rogue_restart"):
                     sched[0], sched[i] = sched[i], sched[0]
                     break
             else:
@@ -1043,13 +1230,15 @@ class PowerLossRunner:
         summary = {
             "status": status,
             "error": error_msg,
+            "reset_mode": self.args.reset_mode,
             "cycles_requested": self.args.cycles,
             "cycles_verified": len(self.cycle_rows),
             "seed": self.args.seed,
             "port": self.args.port,
-            "hub": f"{self.args.hub}:{self.args.hub_port}",
+            "hub": f"{self.args.hub}:{self.args.hub_port}" if self.args.hub else "none",
             "baseline_total": self.oracle["baseline_total"],
             "baseline_bad_blocks": self.oracle["baseline_bad_blocks"],
+            "baseline_uncorrectable_pages": self.oracle.get("baseline_uncorrectable_pages"),
             "total_begins": self.oracle["total_begins"],
             "total_commits": self.oracle["total_commits"],
             "workload_begins": self.oracle["workload_begins"],
@@ -1059,6 +1248,8 @@ class PowerLossRunner:
             "total_bg_writes": self.oracle["total_bg_writes"],
             "total_stalls": self.oracle["total_stalls"],
             "total_mount_cuts": self.oracle["total_mount_cuts"],
+            "total_rogue_restarts": self.oracle["total_rogue_restarts"],
+            "profiles_exercised": self.profiles_exercised,
             "total_wal_rotations": self.oracle["total_wal_rotations"],
             "total_wal_torn": self.oracle["total_wal_torn"],
             "boot_download_retries": self.boot_download_retries,
@@ -1075,43 +1266,55 @@ class PowerLossRunner:
             json.dump(summary, f, indent=2)
 
     def run(self) -> int:
-        status_text = self.run_uhubctl()
-        if "power" not in status_text:
-            raise RuntimeError(f"Target USB hub port not powered: {status_text}")
-
-        if not os.path.exists(self.args.port):
-            self.log_host("Serial port absent at start; powering hub port ON")
-            self.run_uhubctl("on")
-            time.sleep(2.0)
+        if self.args.reset_mode == "uhubctl":
+            status_text = self.run_uhubctl()
+            if "power" not in status_text:
+                raise RuntimeError(f"Target USB hub port not powered: {status_text}")
+            if not os.path.exists(self.args.port):
+                self.log_host("Serial port absent at start; powering hub port ON")
+                self.run_uhubctl("on")
+                time.sleep(2.0)
 
         if not self.args.skip_init:
-            _ = self.power_off_and_on()
+            _ = self.trigger_reset()
             self.run_init()
             self.run_verify_health("baseline")
         else:
+            if not os.path.exists(self.oracle_path):
+                raise FileNotFoundError(f"--skip-init requires existing oracle file: {self.oracle_path}")
             self.open_serial()
 
         schedule = self.build_strategy_schedule(self.args.cycles)
+        profile_sched = self.build_profile_schedule(self.args.cycles)
+        base_reasons = (1, 16) if self.args.reset_mode == "warm_rts" else (1,)
         pending_cut_info: Optional[Dict[str, Any]] = None
 
         for cycle in range(1, self.args.cycles + 1):
             strategy = schedule[cycle - 1]
+            profile_id = profile_sched[cycle - 1]
+            pollute = 1 if (self.args.reset_mode == "warm_rts" and (cycle % 2 == 0)) else 0
             did_mount_cut = False
+            did_rogue = False
             active_strategy = strategy
             if cycle > 1 and strategy == "mount_cut":
-                self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (next_cut=mount_cut) ===")
-                self.inject_mount_cut()
+                self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (next_cut=mount_cut profile={profile_id} pollute={pollute}) ===")
+                self.inject_mount_cut(profile_id, pollute)
                 did_mount_cut = True
                 active_strategy = self.rng.choice(["mid_atom", "mid_ballast", "mid_wal", "mid_dtree", "mid_churn"])
-                self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (post_mount_cut={active_strategy}) ===")
+                self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (post_mount_cut={active_strategy} profile={profile_id}) ===")
             else:
-                self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (next_cut={strategy}) ===")
+                self.log_host(f"=== Cycle {cycle}/{self.args.cycles} (next_cut={strategy} profile={profile_id} pollute={pollute}) ===")
 
-            self.ensure_unity_menu()
-            self.send_cmd("[plr_run]")
+            profile_info = self.enter_plr_run(profile_id, pollute)
             snap = self.collect_verify_snapshot(timeout_s=150.0)
             try:
-                vstat = self.validate_snapshot(snap, update_oracle=True, expect_cold_boot=(cycle > 1))
+                vstat = self.validate_snapshot(
+                    snap,
+                    update_oracle=True,
+                    expect_cold_boot=(cycle > 1),
+                    allowed_reset_reasons=base_reasons,
+                    defer_unchecked_ballast=True,
+                )
             except Exception as exc:
                 self.log_host(f"VERIFICATION FAILED before cycle {cycle}: {exc}")
                 self.send_cmd("STOP")
@@ -1121,18 +1324,37 @@ class PowerLossRunner:
             if cycle > 1 and pending_cut_info is not None:
                 prev_cycle = cycle - 1
                 need_health = (
-                    self.args.health_interval > 0 and (prev_cycle % self.args.health_interval == 0)
+                    vstat.get("need_full_ballast", False) or
+                    (self.args.health_interval > 0 and (prev_cycle % self.args.health_interval == 0))
                 )
                 if need_health:
                     self.send_cmd("RECOVER")
                     self.wait_recover_ok(timeout_s=30.0)
-                    health = self.run_verify_health(f"cycle_{prev_cycle}")
-                    self.ensure_unity_menu()
-                    self.send_cmd("[plr_run]")
+                    health = self.run_verify_health(f"cycle_{prev_cycle}", update_oracle=vstat.get("need_full_ballast", False))
+                    if vstat.get("need_full_ballast", False):
+                        vstat["kept_old"] += health["kept_old"]
+                        vstat["committed_new"] += health["committed_new"]
+                    _ = self.enter_plr_run(profile_id, 0)
                     snap2 = self.collect_verify_snapshot(timeout_s=150.0)
                     _ = self.validate_snapshot(snap2, update_oracle=True, expect_cold_boot=False)
                 else:
                     health = None
+
+                if strategy == "rogue_restart":
+                    self.send_cmd("ROGUE_RESTART")
+                    self.wait_rogue_restart(timeout_s=30.0)
+                    did_rogue = True
+                    next_pid = (profile_id + 1) % FW_PROFILE_COUNT
+                    profile_info = self.enter_plr_run(next_pid, 0)
+                    snap_r = self.collect_verify_snapshot(timeout_s=150.0)
+                    vstat_r = self.validate_snapshot(
+                        snap_r, update_oracle=True, expect_cold_boot=True, allowed_reset_reasons=(3,)
+                    )
+                    self.log_host(
+                        f"Cycle {cycle} ROGUE_RESTART verified on profile={profile_info.get('name') if profile_info else next_pid}: "
+                        f"rst={vstat_r['reset_reason']} up={vstat_r['uptime_ms']}ms"
+                    )
+                    active_strategy = self.rng.choice(["mid_atom", "mid_ballast", "mid_wal", "mid_dtree", "mid_churn"])
 
                 self.send_cmd("GO")
                 go_info = self.wait_go_ok(timeout_s=30.0)
@@ -1141,6 +1363,8 @@ class PowerLossRunner:
                     "cycle": prev_cycle,
                     "strategy": pending_cut_info["strategy"],
                     "mount_cut": pending_cut_info["mount_cut"],
+                    "rogue_restart": pending_cut_info.get("rogue_restart", False),
+                    "profile": pending_cut_info.get("profile", ""),
                     "fallback": pending_cut_info["fallback"],
                     "run_ms": pending_cut_info["run_ms"],
                     "off_s": pending_cut_info["off_s"],
@@ -1168,24 +1392,32 @@ class PowerLossRunner:
                 self.cycle_rows.append(row)
                 self.log_host(
                     f"Cycle {prev_cycle} VERIFIED: rst={row['reset_reason']} up={row['uptime_ms']}ms "
-                    f"old={row['kept_old']} new={row['committed_new']} mut_corrupt={row['mut_corrupt']} "
-                    f"wal_torn={row['wal_torn']} tmp={row['tmp_orphans']} churn={row['churn_orphans']} "
-                    f"dtree={row['dtree_orphans']} bgw={row['bgw_orphans']} reads={row['concurrent_reads']} "
-                    f"meta={row['meta_ops']} bg_w={row['bg_writes']} stalls={row['stalls']} "
-                    f"used={row['used']}/{row['total']}"
+                    f"prof={row['profile'] or 'default'} old={row['kept_old']} new={row['committed_new']} "
+                    f"mut_corrupt={row['mut_corrupt']} wal_torn={row['wal_torn']} tmp={row['tmp_orphans']} "
+                    f"churn={row['churn_orphans']} dtree={row['dtree_orphans']} bgw={row['bgw_orphans']} "
+                    f"reads={row['concurrent_reads']} meta={row['meta_ops']} bg_w={row['bg_writes']} "
+                    f"stalls={row['stalls']} used={row['used']}/{row['total']}"
                 )
             else:
                 self.send_cmd("GO")
                 _ = self.wait_go_ok(timeout_s=30.0)
 
             pending_cut_info = self.execute_workload_and_cut(cycle, active_strategy, mount_cut=did_mount_cut)
+            pending_cut_info["rogue_restart"] = did_rogue
+            pending_cut_info["profile"] = profile_info.get("name", "") if profile_info else ""
 
         self.log_host(f"=== Verifying final cycle {self.args.cycles}/{self.args.cycles} ===")
-        self.ensure_unity_menu()
-        self.send_cmd("[plr_run]")
+        final_pid = profile_sched[-1] if profile_sched else 0
+        _ = self.enter_plr_run(final_pid, 1 if self.args.reset_mode == "warm_rts" else 0)
         snap = self.collect_verify_snapshot(timeout_s=150.0)
         try:
-            vstat = self.validate_snapshot(snap, update_oracle=True, expect_cold_boot=True)
+            vstat = self.validate_snapshot(
+                snap,
+                update_oracle=True,
+                expect_cold_boot=True,
+                allowed_reset_reasons=base_reasons,
+                defer_unchecked_ballast=True,
+            )
         except Exception as exc:
             self.log_host(f"FINAL VERIFICATION FAILED: {exc}")
             self.send_cmd("STOP")
@@ -1195,12 +1427,17 @@ class PowerLossRunner:
         self.send_cmd("RECOVER")
         self.wait_recover_ok(timeout_s=30.0)
 
-        health = self.run_verify_health(f"final_{self.args.cycles}")
+        health = self.run_verify_health(f"final_{self.args.cycles}", update_oracle=vstat.get("need_full_ballast", False))
+        if vstat.get("need_full_ballast", False):
+            vstat["kept_old"] += health["kept_old"]
+            vstat["committed_new"] += health["committed_new"]
         if pending_cut_info is not None:
             row = {
                 "cycle": self.args.cycles,
                 "strategy": pending_cut_info["strategy"],
                 "mount_cut": pending_cut_info["mount_cut"],
+                "rogue_restart": pending_cut_info.get("rogue_restart", False),
+                "profile": pending_cut_info.get("profile", ""),
                 "fallback": pending_cut_info["fallback"],
                 "run_ms": pending_cut_info["run_ms"],
                 "off_s": pending_cut_info["off_s"],
@@ -1228,11 +1465,11 @@ class PowerLossRunner:
             self.cycle_rows.append(row)
             self.log_host(
                 f"Cycle {self.args.cycles} VERIFIED: rst={row['reset_reason']} up={row['uptime_ms']}ms "
-                f"old={row['kept_old']} new={row['committed_new']} mut_corrupt={row['mut_corrupt']} "
-                f"wal_torn={row['wal_torn']} tmp={row['tmp_orphans']} churn={row['churn_orphans']} "
-                f"dtree={row['dtree_orphans']} bgw={row['bgw_orphans']} reads={row['concurrent_reads']} "
-                f"meta={row['meta_ops']} bg_w={row['bg_writes']} stalls={row['stalls']} "
-                f"used={row['used']}/{row['total']}"
+                f"prof={row['profile'] or 'default'} old={row['kept_old']} new={row['committed_new']} "
+                f"mut_corrupt={row['mut_corrupt']} wal_torn={row['wal_torn']} tmp={row['tmp_orphans']} "
+                f"churn={row['churn_orphans']} dtree={row['dtree_orphans']} bgw={row['bgw_orphans']} "
+                f"reads={row['concurrent_reads']} meta={row['meta_ops']} bg_w={row['bg_writes']} "
+                f"stalls={row['stalls']} used={row['used']}/{row['total']}"
             )
 
         self.write_reports("PASS")
@@ -1241,21 +1478,23 @@ class PowerLossRunner:
 
     def cleanup(self) -> None:
         self.close_serial()
-        try:
-            self.run_uhubctl("on")
-        except Exception as exc:
-            self.log_host(f"Warning: failed to restore hub power on cleanup: {exc}")
+        if self.args.reset_mode == "uhubctl":
+            try:
+                self.run_uhubctl("on")
+            except Exception as exc:
+                self.log_host(f"Warning: failed to restore hub power on cleanup: {exc}")
         self.serial_log.close()
 
 
 def main() -> int:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    parser = argparse.ArgumentParser(description="Extreme random power-loss test runner for mosaico_nand_storage")
+    parser = argparse.ArgumentParser(description="Extreme random power-loss / warm-reset test runner for mosaico_nand_storage")
     parser.add_argument("--port", required=True, help="Serial port path (e.g. /dev/ttyUSB0)")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate")
-    parser.add_argument("--hub", required=True, help="uhubctl hub location (e.g. 1-8.3)")
-    parser.add_argument("--hub-port", type=int, required=True, help="uhubctl port number (e.g. 3)")
-    parser.add_argument("--cycles", type=int, default=50, help="Number of power-loss cycles")
+    parser.add_argument("--reset-mode", choices=("uhubctl", "warm_rts"), default="uhubctl", help="Reset mechanism")
+    parser.add_argument("--hub", default=None, help="uhubctl hub location (required for --reset-mode uhubctl)")
+    parser.add_argument("--hub-port", type=int, default=None, help="uhubctl port number (required for --reset-mode uhubctl)")
+    parser.add_argument("--cycles", type=int, default=50, help="Number of power-loss/warm-reset cycles")
     parser.add_argument("--seed", type=int, default=20261211, help="PRNG seed")
     parser.add_argument("--off-min", type=float, default=0.6, help="Minimum power-off seconds")
     parser.add_argument("--off-max", type=float, default=3.0, help="Maximum power-off seconds")
@@ -1263,6 +1502,10 @@ def main() -> int:
     parser.add_argument("--log-dir", default=f"/tmp/mosaico_nand_plr_{ts}", help="Output directory")
     parser.add_argument("--skip-init", action="store_true", help="Reuse existing oracle.json without formatting")
     args = parser.parse_args()
+    if args.cycles < 1:
+        parser.error("--cycles must be >= 1")
+    if args.reset_mode == "uhubctl" and (not args.hub or args.hub_port is None):
+        parser.error("--hub and --hub-port are required when --reset-mode uhubctl")
 
     runner = PowerLossRunner(args)
     try:
