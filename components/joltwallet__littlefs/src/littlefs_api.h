@@ -54,6 +54,7 @@ typedef struct _vfs_littlefs_file_t {
 #endif
 
     uint32_t hash;
+    bool pending_reclaim;
     struct _vfs_littlefs_file_t * next;       /*!< Pointer to next file in Singly Linked List */
 #ifndef CONFIG_LITTLEFS_USE_ONLY_HASH
     char     * path;
@@ -83,6 +84,9 @@ typedef struct {
     esp_littlefs_pre_write_cb_t pre_write_cb;
     void                  *pre_write_ctx;
     uint32_t               pre_write_in_flight;
+    esp_littlefs_pre_write_cb_t reclaim_cb;
+    void                  *reclaim_ctx;
+    uint32_t               reclaim_in_flight;
 #endif
     uint32_t               write_gen;         /*!< Incremented on mutating VFS ops to invalidate snapshots */
 #ifdef CONFIG_VFS_SUPPORT_DIR
