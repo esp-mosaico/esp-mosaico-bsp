@@ -9,6 +9,8 @@
 #include "esp_littlefs.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include <stdatomic.h>
 
 typedef struct {
@@ -20,19 +22,28 @@ typedef struct {
     uint64_t usage_total, usage_used;
 } nand_storage_context_t;
 static nand_storage_context_t s_nand_storage;
-static atomic_flag s_operation = ATOMIC_FLAG_INIT;
+static portMUX_TYPE s_op_init_lock = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_op_mutex_buf;
+static SemaphoreHandle_t s_op_mutex;
 static atomic_int s_nand_status = ESP_ERR_INVALID_STATE;
 static atomic_int s_recoverability = MOSAICO_NAND_STORAGE_FORMAT_NOT_NEEDED;
 static const char *TAG = "mosaico_nand_storage";
 
 static bool begin_operation(void)
 {
-    return !atomic_flag_test_and_set(&s_operation);
+    if (!s_op_mutex) {
+        taskENTER_CRITICAL(&s_op_init_lock);
+        if (!s_op_mutex) {
+            s_op_mutex = xSemaphoreCreateMutexStatic(&s_op_mutex_buf);
+        }
+        taskEXIT_CRITICAL(&s_op_init_lock);
+    }
+    return s_op_mutex && xSemaphoreTake(s_op_mutex, portMAX_DELAY) == pdTRUE;
 }
 static void end_operation(esp_err_t err)
 {
     atomic_store(&s_nand_status, err == ESP_ERR_INVALID_STATE ? ESP_FAIL : err);
-    atomic_flag_clear(&s_operation);
+    xSemaphoreGive(s_op_mutex);
 }
 static void cleanup_partial(nand_storage_context_t *ctx)
 {
@@ -53,10 +64,11 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
     atomic_store(&s_recoverability, MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN);
     ctx->usage_valid = false;
 
+    /* Clear stale sticky errors before starting a fresh init/mount attempt. */
+    storage_blockdev_reset_errors();
     esp_blockdev_handle_t source = NULL;
     esp_err_t err = bsp_nand_flash_init_blockdev(&config->flash, &source);
     if (err != ESP_OK) return err;
-    storage_blockdev_clear_error();
     err = storage_blockdev_wrap(source, config->read_cache_bytes, &ctx->blockdev);
     if (err != ESP_OK) {
         (void)source->ops->release(source);
@@ -68,12 +80,16 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
          * must also work when the old superblock cannot be read. */
         err = storage_volume_size(ctx->blockdev, &volume_bytes);
         if (err != ESP_OK) {
+            const uint64_t min_volume = (uint64_t)ctx->blockdev->geometry.write_size * 2U;
+            const bool too_small = ctx->blockdev->geometry.disk_size < min_volume;
             atomic_store(&s_recoverability,
-                         storage_blockdev_read_error() != ESP_OK
-                             ? MOSAICO_NAND_STORAGE_RETRYABLE_IO
-                             : err == ESP_ERR_NO_MEM
-                                   ? MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN
-                                   : MOSAICO_NAND_STORAGE_RECOVERABLE_FORMAT);
+                         storage_blockdev_media_error() != ESP_OK
+                             ? MOSAICO_NAND_STORAGE_RECOVERABLE_FORMAT
+                             : storage_blockdev_read_error() != ESP_OK
+                                   ? MOSAICO_NAND_STORAGE_RETRYABLE_IO
+                                   : (err == ESP_ERR_NO_MEM || too_small)
+                                         ? MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN
+                                         : MOSAICO_NAND_STORAGE_RECOVERABLE_FORMAT);
             cleanup_partial(ctx);
             return err;
         }
@@ -98,8 +114,11 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
         err = ctx->blockdev->ops->ioctl(ctx->blockdev, ESP_BLOCKDEV_CMD_MARK_DELETED, &trim_all);
         if (err == ESP_OK) err = esp_littlefs_format_blockdev(ctx->blockdev);
         if (err != ESP_OK) {
+            const esp_err_t read_err = storage_blockdev_read_error();
+            /* Do not latch media_error from a failed format as RECOVERABLE_FORMAT (prevents format loops). */
+            storage_blockdev_reset_errors();
             atomic_store(&s_recoverability,
-                         storage_blockdev_read_error() != ESP_OK
+                         read_err != ESP_OK
                              ? MOSAICO_NAND_STORAGE_RETRYABLE_IO
                              : MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN);
             cleanup_partial(ctx);
@@ -119,11 +138,15 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
     err = esp_vfs_littlefs_register(&mount_config);
     if (err != ESP_OK) {
         atomic_store(&s_recoverability,
-                     storage_blockdev_read_error() != ESP_OK
-                         ? MOSAICO_NAND_STORAGE_RETRYABLE_IO
-                         : err == ESP_FAIL
-                               ? MOSAICO_NAND_STORAGE_RECOVERABLE_FORMAT
-                               : MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN);
+                     storage_blockdev_media_error() != ESP_OK
+                         ? MOSAICO_NAND_STORAGE_RECOVERABLE_FORMAT
+                         : storage_blockdev_read_error() != ESP_OK
+                               ? MOSAICO_NAND_STORAGE_RETRYABLE_IO
+                               : err == ESP_ERR_NO_MEM
+                                     ? MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN
+                                     : err == ESP_FAIL
+                                           ? MOSAICO_NAND_STORAGE_RECOVERABLE_FORMAT
+                                           : MOSAICO_NAND_STORAGE_HARDWARE_OR_UNKNOWN);
         /* The wrapper clears its owner slot when VFS releases it. Early
          * validation/allocation failures may leave ownership with us. */
         cleanup_partial(ctx);
@@ -175,8 +198,11 @@ esp_err_t mosaico_nand_storage_unmount(void)
     if (!begin_operation()) return ESP_ERR_INVALID_STATE;
     esp_err_t err = unmount(&s_nand_storage);
     /* A rejected unmount must not turn a working volume into a media error. */
-    if (err == ESP_OK) atomic_store(&s_nand_status, ESP_ERR_INVALID_STATE);
-    atomic_flag_clear(&s_operation);
+    if (err == ESP_OK) {
+        storage_blockdev_reset_errors();
+        atomic_store(&s_nand_status, ESP_ERR_INVALID_STATE);
+    }
+    xSemaphoreGive(s_op_mutex);
     return err;
 }
 
@@ -188,7 +214,7 @@ esp_err_t mosaico_nand_storage_format(const mosaico_nand_storage_config_t *confi
     if (!begin_operation()) return ESP_ERR_INVALID_STATE;
     esp_err_t err = unmount(&s_nand_storage);
     if (err != ESP_OK) {
-        atomic_flag_clear(&s_operation);
+        xSemaphoreGive(s_op_mutex);
         return err;
     }
     err = ensure_mounted(&s_nand_storage, true, &active);
@@ -241,6 +267,6 @@ esp_err_t mosaico_nand_storage_info(uint64_t *total, uint64_t *used)
         ctx->usage_valid = generation == storage_blockdev_generation();
     }
 done:
-    atomic_flag_clear(&s_operation);
+    xSemaphoreGive(s_op_mutex);
     return err;
 }

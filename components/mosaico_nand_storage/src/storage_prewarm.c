@@ -20,10 +20,11 @@
 #define ESP_LITTLEFS_RAW_API
 #include "lfs.h"
 
-#define PREWARM_DONE_BIT     BIT0
-#define PREWARM_YIELD_PAGES  32U
-#define PREWARM_TASK_STACK   6144U
-#define PREWARM_BASE_PRIO    (tskIDLE_PRIORITY + 2U)
+#define PREWARM_DONE_BIT      BIT0
+#define PREWARM_CHECK_PAGES   8U
+#define PREWARM_YIELD_US      20000LL
+#define PREWARM_TASK_STACK    6144U
+#define PREWARM_BASE_PRIO     (tskIDLE_PRIORITY + 1U)
 
 static const char *TAG = "mosaico_nand_storage";
 
@@ -49,6 +50,7 @@ typedef struct {
     uint8_t *bitmap;
     lfs_block_t lookahead_bits;
     uint32_t reads;
+    int64_t last_yield_us;
 } prewarm_scan_ctx_t;
 
 static void prewarm_boost_to_caller(storage_prewarm_t *pw)
@@ -83,12 +85,16 @@ static int prewarm_read(const struct lfs_config *config, lfs_block_t block,
         return LFS_ERR_IO;
     }
 
-    /* Periodically yield outside s->lock so foreground stat()/read() stay responsive. */
-    if ((++sc->reads & (PREWARM_YIELD_PAGES - 1U)) == 0U) {
-        vTaskDelay(1);
-        if (atomic_load_explicit(&pw->cancel, memory_order_acquire) ||
-            storage_blockdev_generation() != pw->start_bdl_gen) {
-            return LFS_ERR_IO;
+    /* Time-based yield avoids freezing foreground writers for seconds at 100 Hz tick rate. */
+    if ((++sc->reads & (PREWARM_CHECK_PAGES - 1U)) == 0U) {
+        const int64_t now_us = esp_timer_get_time();
+        if ((now_us - sc->last_yield_us) >= PREWARM_YIELD_US) {
+            vTaskDelay(1);
+            sc->last_yield_us = esp_timer_get_time();
+            if (atomic_load_explicit(&pw->cancel, memory_order_acquire) ||
+                storage_blockdev_generation() != pw->start_bdl_gen) {
+                return LFS_ERR_IO;
+            }
         }
     }
 
@@ -171,6 +177,7 @@ static void prewarm_task(void *arg)
             .bitmap = bitmap,
             .lookahead_bits = (max_bits < pw->block_count) ? max_bits : pw->block_count,
             .reads = 0,
+            .last_yield_us = t0,
         };
         const struct lfs_config cfg = {
             .context = &sc,
