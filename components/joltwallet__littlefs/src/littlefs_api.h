@@ -47,7 +47,7 @@ typedef struct _vfs_littlefs_file_t {
 
     /* Allocate all other necessary buffers */
     struct lfs_file_config lfs_file_config;
-    uint8_t lfs_buffer[CONFIG_LITTLEFS_CACHE_SIZE];
+    uint8_t *lfs_buffer;
 #if ESP_LITTLEFS_ATTR_COUNT
     struct lfs_attr lfs_attr[ESP_LITTLEFS_ATTR_COUNT];
     time_t lfs_attr_time_buffer;
