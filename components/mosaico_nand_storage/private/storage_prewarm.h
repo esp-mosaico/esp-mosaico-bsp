@@ -9,7 +9,9 @@
 typedef struct storage_prewarm storage_prewarm_t;
 
 /* Start a low-priority isolated read-only LittleFS traversal to populate the
- * mounted volume's lookahead bitmap without holding the VFS volume lock. */
+ * mounted volume's lookahead bitmap (Phase 1) and progressively TRIM free
+ * ghost blocks while idle (Phase 2), resuming after write interruptions and
+ * re-triggering on runtime space-reclaiming mutations. */
 esp_err_t storage_prewarm_start(esp_blockdev_handle_t blockdev, storage_prewarm_t **out);
 
 /* Cancel any running pre-warm task, join it, and release resources before unmount. */

@@ -16,7 +16,9 @@
 static atomic_int s_read_error;
 static atomic_int s_media_error;
 static atomic_uint s_generation;
+static atomic_uint s_fg_activity;
 uint32_t storage_blockdev_generation(void) { return atomic_load(&s_generation); }
+uint32_t storage_blockdev_fg_activity(void) { return atomic_load_explicit(&s_fg_activity, memory_order_relaxed); }
 esp_err_t storage_blockdev_read_error(void) { return atomic_load(&s_read_error); }
 void storage_blockdev_clear_error(void) { atomic_store(&s_read_error, ESP_OK); }
 esp_err_t storage_blockdev_media_error(void) { return atomic_load(&s_media_error); }
@@ -106,6 +108,7 @@ static esp_err_t read_pages(esp_blockdev_handle_t dev, uint8_t *dst, size_t capa
                             uint64_t address, size_t size) {
     storage_blockdev_t *s = dev->ctx;
     if (!dst || capacity < size || !valid_range(dev, address, size)) return ESP_ERR_INVALID_ARG;
+    atomic_fetch_add_explicit(&s_fg_activity, 1U, memory_order_relaxed);
     xSemaphoreTake(s->lock, portMAX_DELAY);
     esp_err_t err = ESP_OK;
     for (size_t offset = 0; offset < size; offset += s->page_size) {
@@ -216,6 +219,7 @@ static bool range_covers_page(uint64_t start, size_t len, uint64_t page_addr, si
 static esp_err_t write_pages(esp_blockdev_handle_t dev, const uint8_t *src, uint64_t address, size_t size) {
     storage_blockdev_t *s = dev->ctx;
     if (!src || !valid_range(dev, address, size)) return ESP_ERR_INVALID_ARG;
+    atomic_fetch_add_explicit(&s_fg_activity, 1U, memory_order_relaxed);
     xSemaphoreTake(s->lock, portMAX_DELAY);
     if (!s->source->ops->write || dev->device_flags.read_only || s->source->device_flags.read_only) {
         xSemaphoreGive(s->lock);
@@ -264,6 +268,7 @@ static esp_err_t write_pages(esp_blockdev_handle_t dev, const uint8_t *src, uint
 static esp_err_t erase_pages(esp_blockdev_handle_t dev, uint64_t address, size_t size) {
     storage_blockdev_t *s = dev->ctx;
     if (!valid_range(dev, address, size)) return ESP_ERR_INVALID_ARG;
+    atomic_fetch_add_explicit(&s_fg_activity, 1U, memory_order_relaxed);
     xSemaphoreTake(s->lock, portMAX_DELAY);
     if (!s->source->ops->erase || dev->device_flags.read_only || s->source->device_flags.read_only) {
         xSemaphoreGive(s->lock);
@@ -305,7 +310,12 @@ static esp_err_t erase_pages(esp_blockdev_handle_t dev, uint64_t address, size_t
 }
 static esp_err_t sync_pages(esp_blockdev_handle_t dev) {
     storage_blockdev_t *s = dev->ctx;
+    atomic_fetch_add_explicit(&s_fg_activity, 1U, memory_order_relaxed);
     xSemaphoreTake(s->lock, portMAX_DELAY);
+    if (dev->device_flags.read_only || s->source->device_flags.read_only) {
+        xSemaphoreGive(s->lock);
+        return ESP_OK;
+    }
     /* Write/erase paths already invalidate touched pages before forwarding; keep valid reads on success. */
     esp_err_t err = flush_pending_erase(s);
     if (err == ESP_OK) {
@@ -317,6 +327,7 @@ static esp_err_t sync_pages(esp_blockdev_handle_t dev) {
 }
 static esp_err_t ioctl_pages(esp_blockdev_handle_t dev, const uint8_t command, void *args) {
     storage_blockdev_t *s = dev->ctx;
+    atomic_fetch_add_explicit(&s_fg_activity, 1U, memory_order_relaxed);
     xSemaphoreTake(s->lock, portMAX_DELAY);
     if (is_readonly_ioctl(command)) {
         esp_err_t err = s->source->ops->ioctl ? s->source->ops->ioctl(s->source, command, args) : ESP_ERR_NOT_SUPPORTED;
@@ -343,6 +354,56 @@ static esp_err_t ioctl_pages(esp_blockdev_handle_t dev, const uint8_t command, v
                 s->has_pending_erase = false;
             }
         } else {
+            invalidate(s);
+        }
+    }
+    xSemaphoreGive(s->lock);
+    return err;
+}
+esp_err_t storage_blockdev_trim_bg(esp_blockdev_handle_t dev, uint64_t address,
+                                   size_t size, uint32_t expected_gen) {
+    if (!dev || !dev->ops || dev->ops->read != read_pages || !dev->ctx) return ESP_ERR_INVALID_ARG;
+    if (!valid_range(dev, address, size)) return ESP_ERR_INVALID_ARG;
+    storage_blockdev_t *s = dev->ctx;
+    xSemaphoreTake(s->lock, portMAX_DELAY);
+    if (!s->source->ops->erase || dev->device_flags.read_only || s->source->device_flags.read_only) {
+        xSemaphoreGive(s->lock);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (atomic_load(&s_generation) != expected_gen) {
+        xSemaphoreGive(s->lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    invalidate_range(s, address, size);
+    const bool covered = s->has_pending_erase &&
+                         range_covers_page(address, size, s->pending_erase_addr, s->page_size);
+    esp_err_t err = mutation_result(s->source->ops->erase(s->source, address, size));
+    if (err == ESP_OK) {
+        if (covered) {
+            s->has_pending_erase = false;
+        }
+    } else {
+        invalidate(s);
+    }
+    xSemaphoreGive(s->lock);
+    return err;
+}
+esp_err_t storage_blockdev_sync_bg(esp_blockdev_handle_t dev, uint32_t expected_gen) {
+    if (!dev || !dev->ops || dev->ops->read != read_pages || !dev->ctx) return ESP_ERR_INVALID_ARG;
+    storage_blockdev_t *s = dev->ctx;
+    xSemaphoreTake(s->lock, portMAX_DELAY);
+    if (dev->device_flags.read_only || s->source->device_flags.read_only) {
+        xSemaphoreGive(s->lock);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (atomic_load(&s_generation) != expected_gen) {
+        xSemaphoreGive(s->lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = flush_pending_erase(s);
+    if (err == ESP_OK && s->source->ops->sync) {
+        err = mutation_result(s->source->ops->sync(s->source));
+        if (err != ESP_OK) {
             invalidate(s);
         }
     }

@@ -47,6 +47,10 @@ static void end_operation(esp_err_t err)
 }
 static void cleanup_partial(nand_storage_context_t *ctx)
 {
+    if (!ctx->mounted) {
+        /* Clear even if VFS took ownership and nulled ctx->blockdev before failing. */
+        bsp_nand_flash_set_sync_blockdev(NULL);
+    }
     if (ctx->blockdev && !ctx->mounted) {
         /* The wrapper clears ctx->blockdev as part of release. */
         (void)ctx->blockdev->ops->release(ctx->blockdev);
@@ -74,6 +78,7 @@ static esp_err_t ensure_mounted(nand_storage_context_t *ctx, bool format, const 
         (void)source->ops->release(source);
         return err;
     }
+    bsp_nand_flash_set_sync_blockdev(ctx->blockdev);
     uint64_t volume_bytes = ctx->blockdev->geometry.disk_size;
     if (!format) {
         /* Preserve existing geometry during normal mounts. Explicit recovery
@@ -185,10 +190,13 @@ static esp_err_t unmount(nand_storage_context_t *ctx)
 {
     if (!ctx->mounted) return ESP_OK;
     storage_prewarm_stop(&ctx->prewarm);
+    bsp_nand_flash_set_sync_blockdev(NULL);
     esp_err_t err = esp_vfs_littlefs_unregister_blockdev(ctx->blockdev);
     if (err == ESP_OK) {
         ctx->mounted = false;
         ctx->usage_valid = false;
+    } else {
+        bsp_nand_flash_set_sync_blockdev(ctx->blockdev);
     }
     return err;
 }
